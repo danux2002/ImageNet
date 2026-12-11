@@ -1,170 +1,179 @@
-# Step-by-Step Plan: Cascaded Detection-Gated TTA Regression
+# Approach 1: Cascaded Detection-Gated TTA Regression (teaching guide and plan)
 
-This plan turns proposal section **4.2.1, “Cascaded Detection-Gated TTA Regression Framework,”** into an implementation sequence for the Nexar pipeline in this repository. It is intentionally limited to Approach 1: the classifier remains, and a second head estimates time-to-accident (TTA) only after the classifier raises an alarm.
+Implements proposal section **4.2.1**. Companion notebook: [notebooks/nexar_cascade_approach1_kaggle.ipynb](../notebooks/nexar_cascade_approach1_kaggle.ipynb).
 
-The goal is to make the experiment understandable and reproducible before starting a long GPU run. Work through the phases in order; do not interpret a low regression loss as success until the timing labels and the evaluation split have been checked.
+How to use this file: read Parts 1 to 3 to understand the idea, follow Part 4 step by step while running the notebook, and use Parts 5 to 7 as the risk list and the checklist.
 
-## 1. First understand the current pipeline
+---
 
-### What the current code does
+## Part 1. The idea in plain words
 
-1. Nexar video has already been converted offline into per-frame VideoMAE feature arrays. The extraction notebook is `notebooks/nexar-videomae2-feature-extraction-full-data.ipynb`; the training notebooks expect those prepared features and other Nexar files to be attached in Kaggle.
-2. `dataset_nexar.py` loads a clip's features and provides its frame labels, causal frame-graph edges, accident time, and (when a manifest is supplied) per-frame `tta` and `w_tta` arrays.
-3. `models/transnet_model.py` contains the VAGNet-style `Img_Trans_Multi_Graph_Net`. Its projection, temporal transformer, attention/graph branches, and fusion produce a shared 256-dimensional frame embedding; its existing classification head maps that embedding to two logits.
-4. `train_nexar.py` has an optional `--tta 1` path. It selects `Img_Trans_Multi_Graph_Net_TTA`, computes a weighted Huber loss, and reports regression metrics as well as classification-style AP/mTTA after mapping TTA to a score.
-5. `tta_labels.py`, `tools/make_nexar_tta_manifest.py`, `tools/audit_nexar_clips.py`, `tools/plot_tta_labels.py`, and the tests support target creation, inspection, and checks. `labels_nexar/nexar_tta_manifest.csv` currently records `toa_frame` and its provenance.
+VAGNet answers one question for each of the 50 frames: *"is an accident coming?"* (a probability).
+The proposal wants a second answer: *"how many seconds until it?"* (TTA).
 
-### What the current code does *not* do
+Approach 1 splits this into two jobs:
 
-- The existing `Img_Trans_Multi_Graph_Net_TTA` is a **unified single-head regressor**. It replaces the classifier output; it is not the cascade described in the proposal.
-- The current Nexar `y` is a **clip class repeated at each frame**, not a frame-by-frame “is a hazard within the next H seconds?” label. It cannot always be used as the cascade's gate target when the horizon is shorter than the clip.
-- The current manifest sets every positive clip's onset to its last frame using `trim_convention`. This is an assumption, not per-clip verified timing. The feature-generation notebook also documents that two positive clips were excluded. Verify timing and coverage against the dataset's source metadata before trusting TTA scores.
-- The Nexar training notebook uses the test split during training-time model selection. A reliable experiment needs a validation split for checkpoint and threshold selection, with the test split used once for final reporting.
-- VAGNet's forward path includes operations over temporal features. Verify that changing a future frame cannot change earlier-frame outputs; an anticipation model must not use future information.
+```
+shared embedding of frame t (256 numbers)
+        |
+        +--> GATE  (256 -> 2, softmax)          "is this frame a hazard?"        runs on EVERY frame
+        |        p(hazard) < threshold  ->  output "Safe", TTA = None
+        |        p(hazard) >= threshold ->  unlock the regression head
+        |
+        +--> REGRESSION (256 -> 64 -> 1 -> softplus)     "how many seconds?"      runs ONLY when unlocked
+```
 
-### Plain-language view of the cascade
+Why bother, versus Approach 2 (one regression head on every frame)?
 
-For each frame, the shared model first computes a hazard probability. If that probability is below a chosen threshold, the output is **Safe** and TTA is `None`. If it meets or exceeds the threshold, the second head runs on the same frame embedding and returns a TTA estimate in seconds.
-
-Example with a threshold of `0.5`:
-
-| Hazard probability | Regression head runs? | System output |
-|---:|:---:|---|
-| `0.20` | No | Safe, TTA = `None` |
-| `0.83` | Yes | Hazard, predicted TTA (for example, `1.4 s`) |
-
-During **training**, do not use the model's predicted gate to decide which regression examples receive a loss: early classifier mistakes could otherwise starve the regressor of training examples. Train the classifier against ground-truth gate labels, and train the regressor on ground-truth eligible hazard frames. Apply the predicted gate only at inference and when measuring end-to-end gated results.
-
-## 2. Decisions to lock before implementation
-
-Write these choices into the experiment configuration/log so that runs can be compared fairly:
-
-1. **Dataset and timing source:** Start with Nexar, and establish the true accident onset for each clip from official annotations or verified trimming metadata. Preserve the source in the manifest. Do not silently substitute “last frame” for a missing onset.
-2. **Horizon `H`:** Choose one value in seconds (for example, `2.0 s`) for the first cascade run. Keep the same `H` for its labels, output interpretation, and metrics. The existing default is `5.0 s`; with 50 frames at 10 fps and onset at frame 49, it does not censor positive targets.
-3. **Frame-level gate definition:** Recommended first definition: gate-positive means an accident is within the next `H` seconds, using the verified onset and frame time; otherwise gate-negative. Decide whether the exact `H`-second boundary is positive, and use that rule consistently. Compute this target from clip label, onset, frame index, FPS, and `H`; do not infer it only from a TTA value clipped to `H`.
-4. **Regression samples:** Regress only on frames with verified, finite TTA inside the chosen horizon. Decide whether to include the impact frame (the proposal's formula assigns it TTA `0`) and exclude any post-impact frames. Keep that convention consistent in training and evaluation.
-5. **Threshold:** Tune the gate threshold on validation data only. Do not select `0.5` merely because it is a common default.
-6. **Validation split:** Split training data into training and validation sets. If multiple Nexar clips come from the same source video, keep all clips from a source in one split to prevent leakage.
-
-## 3. Implementation phases
-
-### Phase 0 — Audit labels, inputs, and experimental split
-
-**Files to start with:** `labels_nexar/nexar_tta_manifest.csv`, `tta_labels.py`, `dataset_nexar.py`, `tools/audit_nexar_clips.py`, `tests/test_manifest.py`, and the Nexar labeling/training notebooks.
-
-1. Run the existing clip audit and target plotting workflow. Check feature shapes, frame counts, labels, frame rate, and target curves.
-2. Trace how each Nexar clip was trimmed and sampled. Obtain the actual per-clip accident onset/time offset, including test clips; record whether each value is official or inferred.
-3. Update the manifest-generation/data-preparation process to retain verified onset information and its provenance. Reject missing or inconsistent positive timing rather than silently falling back to the last frame for a research result.
-4. Add a frame-level gate target using the definition chosen above. Keep the existing clip label and TTA target available; they answer different questions.
-5. Build a train/validation split from training data, grouping by source-video identity where available. Keep test data out of training, checkpoint selection, and threshold selection.
-6. Update manifest and labeling tests to cover positives, negatives, boundary cases at `H`, onset outside the observed clip, and source/provenance checks.
-
-**Ready to move on when:** a small set of clips has been manually checked against source timing; every training/validation row has unambiguous labels; no clip or source group crosses splits; and the automated label tests pass.
-
-### Phase 1 — Establish a trustworthy classifier baseline
-
-**Files:** `train_nexar.py`, `dataset_nexar.py`, `models/transnet_model.py`, and the Kaggle training notebook.
-
-1. Run the existing classifier using the same feature files, split, and preprocessing intended for the cascade.
-2. Confirm model input dimensions match the actual stored features (the Kaggle examples use 768-dimensional VideoMAE features; trainer defaults may reflect an older feature extractor).
-3. Use validation data for checkpoint selection. Record test metrics only after choices are frozen.
-4. Save the classifier checkpoint and the configuration that produced it. It will initialize the cascade detector and shared backbone.
-5. Measure and log the baseline's AP and anticipation metric (mTTA, if the protocol and timing support it), along with the exact evaluation implementation.
-
-**Ready to move on when:** a short smoke run completes, checkpoint save/load works, output shapes are known, and baseline metrics can be reproduced.
-
-### Phase 2 — Add a cascade model without breaking existing models
-
-**File:** `models/transnet_model.py`.
-
-1. Refactor the VAGNet path only as much as needed to expose its shared per-frame 256-dimensional embedding before the current classifier. Preserve the current classifier class and behavior.
-2. Add a separate cascade model (for example, `Img_Trans_Multi_Graph_Net_Cascade`) that uses the shared embedding and has:
-   - a two-logit classification head, compatible with the current cross-entropy baseline; and
-   - a small regression MLP, `256 → 64 → 1`, followed by Softplus as proposed.
-3. Return explicit outputs such as `hazard_logits`, `hazard_probabilities`, and `tta_prediction`. Avoid returning the same tensor under different meanings just to match the unified-regressor interface.
-4. Keep tensor shapes explicit and test one clip end to end: 50 frame embeddings should produce 50 gate predictions and 50 TTA values.
-5. Load the classifier checkpoint into the shared VAGNet layers and detector. Initialize only the new regression head from scratch. Verify missing/unexpected checkpoint keys; do not hide shape mismatches.
-6. Add a causality test: perturb a future frame and assert earlier gate and regression outputs do not change. Check the full path, including graph operations and normalization, not just the temporal transformer.
-
-**Ready to move on when:** the old model still produces its original outputs, the new model's shapes and ranges are valid, checkpoint transfer is verified, and future-frame perturbations do not affect earlier predictions.
-
-### Phase 3 — Train both tasks with ground-truth gating
-
-**Files:** `train_nexar.py`, `dataset_nexar.py`, and (if needed) `tta_labels.py`.
-
-1. Add an explicit cascade training option rather than changing the default classifier or confusing it with `--tta` unified regression.
-2. Pass the selected manifest, horizon, FPS, and split into both datasets. Return the frame-level gate target and a regression-valid mask/weight alongside the existing values.
-3. Compute a frame-wise classification loss (cross-entropy on the two logits) on labeled frames. Consider class weighting or a sampler only after measuring the gate-label imbalance.
-4. Compute a regression loss only where the **ground-truth** gate is positive and the TTA label is valid. Start with the proposal's weighted Huber loss; normalize by the sum of selected weights, and handle a batch with no eligible frames without a fabricated TTA target.
-5. Combine losses as `L = L_gate + lambda_tta * L_tta`. Start with `lambda_tta = 1`, log both component losses separately, and tune only on validation data.
-6. Keep batches and gradients sound: zero gradients before accumulation, and ensure the final partial accumulation group is stepped. Add finite-value checks for loss and predictions.
-7. Train only the new heads initially or use a smaller learning rate for pretrained shared layers. Compare this with fine-tuning only if validation results justify it.
-
-**Ready to move on when:** a smoke training run updates both heads, regression loss is based only on valid ground-truth hazard frames, classifier gradients are present on safe and hazard frames, and checkpoints reload correctly.
-
-### Phase 4 — Implement gated inference and evaluation
-
-**Files:** `train_nexar.py`, `eval_utils.py` (only if its interface must change), and the Kaggle notebook.
-
-1. At inference, compute the shared embedding and gate probability for each frame.
-2. For gate probability below threshold, report `safe` and TTA `None`; do not execute the regression MLP for those frames. For probability at or above threshold, execute the regression MLP and report a non-negative TTA in seconds, bounded to the configured horizon for the displayed/evaluated value.
-3. Save per-frame gate probabilities, predictions, ground truth, validity masks, clip IDs, and the chosen threshold so metrics can be recomputed.
-4. Report gate metrics (precision/recall, AP, false-alarm rate, and alarm timing) and regression MAE/RMSE/R² on valid accident frames.
-5. Report regression results in two ways:
-   - **Oracle-gated:** evaluate the regressor on ground-truth eligible frames, to show regression-head capability.
-   - **End-to-end gated:** evaluate only predictions emitted by the learned gate, while also reporting missed hazards and gate coverage. A low error on a tiny selected subset must not hide missed accidents.
-6. Sweep the gate threshold on validation data and report the resulting alarm/coverage trade-off. Freeze the threshold before evaluating test.
-7. Do not use the existing `evaluation()` API with raw seconds. Its input is a probability-like score. If retaining AP/mTTA compatibility, define and document a monotonic mapping such as `score = 1 - clip(TTA, 0, H) / H`, and apply it only to emitted regression values with a documented safe-frame policy.
-
-**Ready to move on when:** a synthetic case verifies both gate branches, `None` is represented safely in saved outputs, regression metrics exclude undefined/invalid targets, and all test metrics are computed without tuning on test.
-
-### Phase 5 — Compare approaches and run ablations
-
-Use the same verified timing labels, source-grouped split, features, horizon, and training budget for each comparison:
-
-1. Existing VAGNet classifier (detection baseline).
-2. Existing unified TTA regressor (`--tta 1`) as the Approach 2 comparison.
-3. New detection-gated cascade (Approach 1).
-4. Cascade ablations: unweighted vs weighted Huber; frozen vs lightly fine-tuned shared layers; and multiple validation-selected gate thresholds.
-
-Report AP/recall and alarm timing for detection, plus MAE/RMSE/R² and coverage/missed-hazard counts for TTA. Include performance by TTA range (for example `0–1 s`, `1–2 s`, and `2–H s`) when each range has enough samples. State the timing source, split, horizon, threshold, checkpoint rule, and number of evaluated frames next to each result.
-
-**Do not include knowledge distillation here.** It is a separate proposal contribution (Novelty 2) and should only be introduced after the cascade experiment is valid and reproducible.
-
-## 4. Suggested code ownership
-
-| Area | Likely files | Change |
+| | Approach 2 (unified, already in the repo as `--tta 1`) | Approach 1 (cascade, this plan) |
 |---|---|---|
-| Verified timing and frame targets | `tools/make_nexar_tta_manifest.py`, `tta_labels.py`, `dataset_nexar.py` | Store verified onset/provenance; provide gate target and valid regression frames |
-| Shared model and two heads | `models/transnet_model.py` | Expose shared embedding; add a separate cascade model |
-| Training, validation, checkpointing | `train_nexar.py` | Gate loss + masked TTA loss; validation-only checkpoint/threshold selection |
-| Metrics and prediction artifacts | `train_nexar.py`, possibly `eval_utils.py` | Gate and conditional-regression metrics; save enough to audit results |
-| Regression tests | `tests/test_tta_labels.py`, `tests/test_manifest.py`, plus focused model/trainer tests | Labels, loss masking, output shapes, checkpoint transfer, causality, and inference branches |
-| Kaggle execution | `notebooks/nexar_tta_train_kaggle.ipynb` | Launch the new cascade option using the correct branch and verified inputs |
+| Safe frames | get a stand-in target `H` (a made-up number) | get **no** TTA at all (`None`) |
+| Regression loss | on every frame | only on frames that really are hazards |
+| Risk | the stand-in `H` can distort what the head learns | needs a good gate; a missed hazard gets no TTA |
+| Output for the planner | a number always | `None`, or seconds |
 
-Keep the current classifier and unified regressor runnable as controls. Avoid changing DAD, DoTA, DADA, or the feature-distillation pipeline as part of this Nexar-first implementation.
+The proposal's argument: no "dummy value" is needed for normal driving, so the regression head only learns the countdown it is meant to learn.
 
-## 5. First practical session
+## Part 2. Concepts you need (with one worked example)
 
-If you are starting now, do these in order:
+Take one Nexar accident clip: 50 frames, 10 fps, impact on frame 49 (`a = 49`). **Both approaches default to `H = 5 s`**; the table below uses `H = 2 s` only because the gate then switches on partway through the clip, which makes the idea easier to see. At `H = 5` the gate target is 1 on all 50 frames (see point 1 below).
+For frame `t` the time left is `lead = (a - t) / fps`.
 
-1. Open `docs/REPO_GUIDE.md` for the wider repository map, but treat its implementation-status section as a snapshot; the current `train_nexar.py` and model already contain a unified TTA path.
-2. Read `tta_labels.py` and the manifest. Write down what `toa_source=trim_convention` means and why that is not enough to validate the experiment.
-3. Run the audit and plotting tools on the feature dataset in Kaggle, where the attached Nexar features and graph inputs are available.
-4. Resolve accident timing and create a source-grouped train/validation split **before** comparing model quality.
-5. Reproduce the classifier on the chosen split. Only then add the cascade model and losses.
-6. Run label/unit tests, one-batch forward tests, one-epoch smoke training, checkpoint reload, and the causality test before a full run.
+| frame t | 0 .. 29 | 30 | 31 | ... | 48 | 49 |
+|---|---|---|---|---|---|---|
+| lead (s) | 4.9 .. 2.0 | 1.9 | 1.8 | ... | 0.1 | 0.0 |
+| **TTA target** `min(lead, H)` | 2.0 | 1.9 | 1.8 | ... | 0.1 | 0.0 |
+| **Gate target** (1 = hazard) | 0 | 1 | 1 | ... | 1 | 1 |
+| **Regression mask** | 0 | 1 | 1 | ... | 1 | 1 |
 
-## 6. Completion checklist
+A non-accident clip: TTA target 2.0 everywhere, gate target 0 everywhere, regression mask 0 everywhere.
 
-- [ ] TTA onset source verified and stored per clip; no silent onset fallback in scored experiments.
-- [ ] Frame-level gate labels and regression-valid mask tested at horizon and impact boundaries.
-- [ ] Train/validation/test split prevents source-video leakage; test is untouched during tuning.
-- [ ] Existing classifier still works and remains a fair baseline.
-- [ ] Cascade shares one embedding computation and has distinct classifier/regressor outputs.
-- [ ] Detector checkpoint transfer is verified; regression head starts fresh.
-- [ ] Training uses ground-truth gate labels and only valid hazard-frame regression losses.
-- [ ] Inference returns safe/`None` below threshold and executes the regression head only above threshold.
-- [ ] Full model path passes future-frame causality checks.
-- [ ] Gate, oracle-regression, and end-to-end gated metrics are saved and reported.
-- [ ] Approach 1, Approach 2, and classifier baseline use the same verified data protocol.
+Vocabulary:
+
+* **Horizon `H`**: how far ahead we call something a hazard. A frame is a hazard only if impact is *less than* `H` seconds away. Exactly `H` away is **not** a hazard (the notebook fixes this boundary).
+* **Gate**: the classification head. Trained with cross-entropy on the gate target.
+* **Regression head**: the small MLP. Trained **only where the regression mask is 1**.
+* **Ground-truth gating in training**: the regression loss uses the *true* hazard frames, never the gate's own guesses. Otherwise a weak early gate would hide frames from the regressor and it could never improve. The *predicted* gate is used only at inference and in the "end-to-end" evaluation.
+* **Oracle vs end-to-end evaluation**: *oracle* = score the regression head on the true hazard frames (what the head can do). *End-to-end* = score only what the learned gate actually emitted, and also count the hazards it missed. Both are reported, because a tiny, easy emitted subset can look good while many accidents get no TTA.
+* **`None`**: closed-gate output. Saved as `NaN` in arrays.
+
+Two consequences worth knowing before you start:
+
+1. **With `H = 5` (the default for both approaches) the gate target equals the baseline's label.** Every frame of every Nexar accident clip is within 5 s of impact, so the gate is the same "clip class repeated on every frame" as the baseline, and "Safe" simply means "non-accident clip". The cascade is still valid: the regression head still trains only on accident frames and safe frames still get `None`. The cost is that frame 0 (4.9 s before impact) must already be called a hazard. A shorter horizon (try `H = 2` as an ablation) turns the gate into a real "within 2 s" detector. Whatever `H` you pick, **use the same value for Approach 1 and Approach 2**.
+2. **Every training positive has the identical countdown** (impact on the last frame). A model that only knows *which frame index* it is looking at can already get a near-zero regression error. Low regression error on trimmed clips is therefore weak evidence that the model reads the scene. The notebook prints a "position-only" reference to keep you honest.
+
+## Part 3. What the repo has now and what it lacks
+
+Verified by reading the code at commit `6b1b72e`:
+
+| Piece | Status |
+|---|---|
+| Per-frame TTA target, weights ([tta_labels.py](../tta_labels.py)), manifest, audit, plots, tests | Done |
+| `Img_Trans_Multi_Graph_Net` = VAGNet backbone + gate-shaped head `FC 256 -> FC 2` | Done ([models/transnet_model.py](../models/transnet_model.py)) |
+| `Img_Trans_Multi_Graph_Net_TTA` = backbone + single regression head | Done (this is **Approach 2**, not the cascade) |
+| `train_nexar.py --tta 1`: weighted Huber on every frame, MAE/RMSE/R2 | Done |
+| **Frame-level gate target** (hazard within `H`) | **Missing** (the loader's `y` is the clip label repeated) |
+| **Cascade model** (gate + regression sharing one embedding) | **Missing** |
+| **Regression loss restricted to hazard frames** | **Missing** |
+| **Gated inference** (`None` below the threshold) | **Missing** |
+| **Validation split** and threshold selection | **Missing** (the trainer picks its best epoch on the *test* split) |
+
+The new notebook supplies the missing rows **without editing the repo's code**. It imports `Img_Trans_Multi_Graph_Net`, `tta_labels` and `eval_utils` from the repo and defines the rest itself, so the controls (`train_nexar.py` baseline and `--tta 1`) stay exactly as they are. Moving the cascade code into `train_nexar.py` can be a later clean-up.
+
+How the notebook reuses the backbone: `CascadeNet` subclasses `Img_Trans_Multi_Graph_Net` and attaches a forward hook to `classify_fc2`. The input of `classify_fc2` *is* the 256-d shared embedding, and `classify_fc2` *is* the gate (`256 -> 2`), so a VAGNet checkpoint loads into it key for key. Only the regression head is new.
+
+## Part 4. Step by step
+
+Each step says what to do, why, and how to know it worked. Section numbers refer to the notebook.
+
+### Step 0. Get the notebook running on Kaggle (smoke run)
+* Push the branch, import the notebook, attach only the dataset `nexar-videomae2-finetuned-features`, enable GPU and Internet.
+* Leave `SMOKE = True`. Run top to bottom.
+* **Done when** every cell completes, the shape asserts in Section 4 pass, and a `cascade_report.json` exists. Numbers from a smoke run mean nothing.
+
+### Step 1. Understand and lock the labels (Section 2)
+* Run the concept cell and read the printed arrays. Check that `H = 5` gives 50 gate-positive frames per accident clip (and `H = 2` gives 20, if you try it).
+* **Why:** every later number depends on this definition.
+* **Done when** you can explain, without looking, why frame 29 is *not* a hazard and frame 30 is (strict inequality at `H`).
+
+### Step 2. Build the data (Section 3)
+* The manifest is generated from the attached features. A 10 % stratified validation split is cut from the *training* clips (fixed seed). The test split is untouched.
+* **Why a validation split:** the repo trainer chooses its best epoch on the test split, so its numbers are optimistic. Here, epoch and threshold are chosen on validation; test is scored once.
+* **Source leakage:** Nexar training clips are one per source video, so a random split is safe. (The test clips share sources, up to 3 per source, but test is never used for tuning.)
+* **Done when** the overlap asserts pass and the printed gate-positive share is about 50 % of all frames at `H = 5` (all 50 frames of each accident clip, none of the non-accident clips). At `H = 2` it drops to about 10 %, and that imbalance is when `GATE_POS_WEIGHT` becomes useful.
+
+### Step 3. Build the cascade model (Section 4)
+* `CascadeNet` returns the gate logits, the hazard probability and the TTA (or `NaN`) per frame, in three modes: `none` (gate only), `all` (regression on every frame), `gated` (regression only where `p >= thr`).
+* **Done when** the asserts pass: `(50, 2)` gate logits, `(50,)` hazard probability, `(50,)` non-negative TTA, `NaN` on closed-gate frames, and the `gated` path equals the `all` path wherever the gate is open.
+
+### Step 4. Check causality (Section 5)
+* An anticipation model must not see the future. The probe perturbs the last frame and measures how much frames 0 to 48 change, through the whole network.
+* **Known risk:** PyG `InstanceNorm` normalises over all 50 frames, so it can leak the future into earlier frames. The notebook offers `CAUSAL_NORM = True` (per-frame `LayerNorm`, which has no parameters either, so checkpoints stay key-compatible) and `CAUSAL_MASK = True`. The repo's original path is probed for comparison.
+* **Done when** your configuration shows a change near `1e-6` or smaller for both gate and TTA. If not, do not report anticipation numbers.
+* Not verified yet: I could not run torch locally, so what the probe prints is **unknown until you run it**.
+
+### Step 5. Train in three stages (Sections 6 and 8)
+* **Stage A, gate:** train backbone + gate with cross-entropy. Result = the detection baseline under the same protocol.
+* **Stage B, regression:** freeze backbone and gate, train only the new head, on ground-truth hazard frames, with the per-frame weights (weighted Huber, or MSE via `REG_LOSS`).
+* **Stage C, joint (optional):** unfreeze all, small learning rate for the backbone. `L = L_gate + LAMBDA_TTA * L_tta`.
+* Details that matter: a clip with no eligible frames adds **no** regression term (no dummy target); the last partial accumulation group is stepped (the repo trainer drops it); non-finite losses are skipped and counted.
+* **Why staged:** the proposal cites gradient conflict when two objectives train together from scratch.
+* **Done when** the stage-A gate loss falls, the stage-B regression loss falls, and `skipped_nonfinite` stays 0.
+
+### Step 6. Pick the gate threshold on validation (Section 9)
+* The notebook sweeps 0.05 to 0.95, shows precision, recall, F1, false alarms on non-accident clips, hazard coverage and end-to-end MAE, and freezes the threshold with the best validation frame F1. You may choose another rule (for example a fixed false-alarm budget), but choose it *before* looking at test.
+* It also runs the real `gated` inference path on validation clips and checks it matches the offline rebuild.
+* **Done when** the threshold is frozen and the consistency check passes.
+
+### Step 7. Evaluate on test once (Section 10)
+Report these together, with the config printed next to them:
+
+| Block | Meaning |
+|---|---|
+| Gate, clip level | AP / mTTA / TTA@R80 from the repo's `evaluation()` on `p(hazard)` |
+| Gate, frame level | precision / recall / F1 against the horizon gate target, false alarms, mean alarm lead time |
+| Oracle regression | MAE / RMSE / R2 on true hazard frames, plus MAE for 0 to 1 s, 1 to 2 s (and 2 to `H` s if `H > 2`) |
+| End-to-end gated | the same errors on emitted hazard frames, plus **coverage**, **missed hazard frames** and **false-alarm frames** |
+| Position-only reference | countdown from frame index alone |
+
+### Step 8. Ablations (Section 11)
+Change one setting at a time with the same split: weighting (`none` / `linear`, `W_MAX`), Huber vs MSE, horizon (the default 5, then 1, 2, 3; rerun Approach 2 at the same value), joint fine-tuning, gate class weight, the causal fix, impact frame in or out.
+
+### Step 9. Compare with the other approaches
+Same split, horizon and features: (1) detection baseline = stage A alone; (2) Approach 2 = `notebooks/nexar_tta_train_kaggle.ipynb`; (3) Approach 1 = this notebook. State the timing source, horizon, threshold, checkpoint rule and number of frames next to every number. Do **not** add knowledge distillation here (proposal Novelty 2).
+
+## Part 5. Risks and open questions (read before believing any number)
+
+1. **Impact timing is assumed.** The manifest says impact = last frame (`toa_source = trim_convention`) for all 1420 positives. For the 672 **test** positives Nexar ends clips 0.5, 1.0 or 1.5 s *before* the collision (paper section 4.1; dataset card `time_to_accident`), so their true impact frame is 54, 59 or 64, outside the clip. Test regression errors on positives are biased by that offset, and the gate target on test is mislabelled for the last frames. For training positives the cut annotation (event vs alert time) is not documented in this repo. **Action:** get per-clip offsets from the Nexar dataset card (gated; accept the license) and add a `toa_source = csv` path to the manifest tool. Until then trust validation for regression quality and use test mainly for gate AP and false alarms.
+2. **Causality** (Step 4). Unverified until the probe is run.
+3. **Shortcut risk** (Part 2, point 2). On training-style clips a frame-index-only model scores near-perfectly. A model that really helps must beat the position-only reference on the **test** positives, where the offset breaks that shortcut.
+4. **`evaluation()` fragility.** It returns AP above 1 when any score is exactly 0 (negatives then count as true positives) and can raise `IndexError` on a collapsed gate. I reproduced the first on synthetic data. The notebook floors scores at `1e-6` and catches the second, and prints NaN instead of crashing. The repo's `--tta` path already floors its score for the same reason.
+5. **Two training positives skipped** (`00336`, `00383`) by the extraction notebook, reason unrecorded. Ask the supervisors.
+6. **MSE or Huber?** The proposal text names MSE for Approach 1 and Huber for Approach 2. The notebook defaults to Huber for comparability and lets you switch (`REG_LOSS`).
+7. **Gate AP on positive clips with `H < 5`:** `evaluation()` treats *every* frame of a positive clip as positive, so an alarm 3 s before impact counts as a correct detection there, while the frame-level metrics count it as a false alarm. Both are reported on purpose; say which one you mean.
+8. **Not tested locally.** Torch cannot be imported in this environment. The numpy parts (gate target, masks, metrics, threshold logic) were run on synthetic data; the model, training and Kaggle cells were only syntax-checked and reviewed. Expect to fix small issues on the first Kaggle run.
+
+## Part 6. File and ownership map
+
+| Area | File | Status |
+|---|---|---|
+| Cascade model, gate/mask labels, losses, staged training, gated inference, metrics | [notebooks/nexar_cascade_approach1_kaggle.ipynb](../notebooks/nexar_cascade_approach1_kaggle.ipynb) | New |
+| Label math, manifest | [tta_labels.py](../tta_labels.py), [tools/make_nexar_tta_manifest.py](../tools/make_nexar_tta_manifest.py) | Reused, unchanged |
+| VAGNet backbone | [models/transnet_model.py](../models/transnet_model.py) | Reused, unchanged |
+| AP / mTTA | [eval_utils.py](../eval_utils.py) | Reused, unchanged |
+| Controls (baseline, Approach 2) | [train_nexar.py](../train_nexar.py), [notebooks/nexar_tta_train_kaggle.ipynb](../notebooks/nexar_tta_train_kaggle.ipynb) | Unchanged |
+
+Later, once the experiment is valid: move `CascadeNet`, `gate_targets` and the metrics into the repo with unit tests (gate boundaries, mask rules, closed/open gate, causality), and add a `--cascade` option to the trainer.
+
+## Part 7. Completion checklist
+
+- [ ] Smoke run completes on Kaggle; all asserts pass.
+- [ ] Gate boundary understood and tested (`H` is not a hazard, `H - 1/fps` is, impact is).
+- [ ] Causality probe passes for the chosen configuration.
+- [ ] Validation split disjoint from train and test; test untouched during tuning.
+- [ ] Stage A gate trained; baseline numbers saved.
+- [ ] Stage B regression trained on ground-truth hazard frames only.
+- [ ] Threshold chosen on validation, frozen, gated path matches offline rebuild.
+- [ ] Test report saved: gate, oracle, end-to-end (with coverage and misses), position-only reference.
+- [ ] Per-clip impact timing verified, or the report states clearly that it is assumed.
+- [ ] Approach 1, Approach 2 and the classifier baseline compared on the same protocol.
