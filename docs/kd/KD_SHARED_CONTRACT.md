@@ -20,7 +20,7 @@ The **student** is a small model that sees raw frames and learns to output the s
 
 | | Person A: MoViNet | Person B: MobileViTv3 |
 |---|---|---|
-| Branch (from `gayashan/Knowladge-dist`) | `kd/movinet` | `kd/mobilevitv3` |
+| Branch | `gayashan/Knowladge-dist` | person B's choice (e.g. `kd/mobilevitv3`) |
 | Code folder | `kd/movinet/` | `kd/mobilevitv3/` |
 | Kaggle notebook | `notebooks/kd_movinet_kaggle.ipynb` | `notebooks/kd_mobilevitv3_kaggle.ipynb` |
 | Kaggle output dir | `/kaggle/working/kd_movinet/` | `/kaggle/working/kd_mobilevitv3/` |
