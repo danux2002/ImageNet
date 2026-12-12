@@ -136,7 +136,7 @@ Report these together, with the config printed next to them:
 | Gate, frame level | precision / recall / F1 against the horizon gate target, false alarms, mean alarm lead time |
 | Oracle regression | MAE / RMSE / R2 on true hazard frames, plus MAE for 0 to 1 s, 1 to 2 s (and 2 to `H` s if `H > 2`) |
 | End-to-end gated | the same errors on emitted hazard frames, plus **coverage**, **missed hazard frames** and **false-alarm frames** |
-| Position-only reference | countdown from frame index alone |
+| Position-only reference | countdown from frame index alone (exactly 0 while the manifest assumes trim timing; only informative once real timing is in the manifest) |
 
 ### Step 8. Ablations (Section 11)
 Change one setting at a time with the same split: weighting (`none` / `linear`, `W_MAX`), Huber vs MSE, horizon (the default 5, then 1, 2, 3; rerun Approach 2 at the same value), joint fine-tuning, gate class weight, the causal fix, impact frame in or out.
@@ -148,7 +148,7 @@ Same split, horizon and features: (1) detection baseline = stage A alone; (2) Ap
 
 1. **Impact timing is assumed.** The manifest says impact = last frame (`toa_source = trim_convention`) for all 1420 positives. For the 672 **test** positives Nexar ends clips 0.5, 1.0 or 1.5 s *before* the collision (paper section 4.1; dataset card `time_to_accident`), so their true impact frame is 54, 59 or 64, outside the clip. Test regression errors on positives are biased by that offset, and the gate target on test is mislabelled for the last frames. For training positives the cut annotation (event vs alert time) is not documented in this repo. **Action:** get per-clip offsets from the Nexar dataset card (gated; accept the license) and add a `toa_source = csv` path to the manifest tool. Until then trust validation for regression quality and use test mainly for gate AP and false alarms.
 2. **Causality** (Step 4). Unverified until the probe is run.
-3. **Shortcut risk** (Part 2, point 2). On training-style clips a frame-index-only model scores near-perfectly. A model that really helps must beat the position-only reference on the **test** positives, where the offset breaks that shortcut.
+3. **Shortcut risk** (Part 2, point 2). On training-style clips a frame-index-only model scores near-perfectly. The position-only reference is measured against the manifest, which assumes impact on the last frame everywhere, so it is exactly 0 on every split (confirmed on the Kaggle smoke run). It cannot expose the test offset until the manifest holds verified per-clip timing; treat it as a reminder, not a test.
 4. **`evaluation()` fragility.** It returns AP above 1 when any score is exactly 0 (negatives then count as true positives) and can raise `IndexError` on a collapsed gate. I reproduced the first on synthetic data. The notebook floors scores at `1e-6` and catches the second, and prints NaN instead of crashing. The repo's `--tta` path already floors its score for the same reason.
 5. **Two training positives skipped** (`00336`, `00383`) by the extraction notebook, reason unrecorded. Ask the supervisors.
 6. **MSE or Huber?** The proposal text names MSE for Approach 1 and Huber for Approach 2. The notebook defaults to Huber for comparability and lets you switch (`REG_LOSS`).
