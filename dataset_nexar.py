@@ -1,9 +1,12 @@
+import csv
 import glob
 import random
 import os
 import numpy as np
 import torch
 import math
+
+from tta_labels import (DEFAULT_FPS, DEFAULT_HORIZON, tta_targets, tta_weights)
 
 from torch.utils.data import Dataset
 import torch.nn.functional as F
@@ -23,8 +26,20 @@ import spacy
 
 # start_frame = 150 - 45
 
+def _path_parts(p):
+    """Split a path into components on either separator.
+
+    Paths are built with os.path.join (a backslash on Windows) but the original
+    code split them on '/', so video_name and the positive/negative lookup broke
+    off-Linux. This keeps the same code working in both places.
+    """
+    return os.path.normpath(p).replace("\\", "/").split("/")
+
+
 class Dataset(Dataset):
-    def __init__(self, dataset_path, img_dataset_path, split_path, ref_interval, objmap_file, training):
+    def __init__(self, dataset_path, img_dataset_path, split_path, ref_interval, objmap_file, training,
+                 manifest_path=None, horizon=DEFAULT_HORIZON, fps=DEFAULT_FPS,
+                 censor=True, weight_mode="linear", w_max=5.0):
 
         """
         Input:
@@ -36,9 +51,23 @@ class Dataset(Dataset):
         annofile: File containing TOA annotations
         training: Flag to determine train/test phase
 
+        TTA regression (all optional; without manifest_path the loader behaves
+        exactly as before and returns zero-filled TTA targets):
+        manifest_path: nexar_tta_manifest.csv, the source of truth for timing
+        horizon: anticipation horizon H in seconds, the target for safe frames
+        fps: frames per second, to convert frame counts into seconds
+        censor: True for the horizon-censored design, False for countdown-to-zero
+        weight_mode / w_max: per-frame loss weighting, see tta_labels.tta_weights
+
         """
 
         self.training = training
+        self.horizon = horizon
+        self.fps = fps
+        self.censor = censor
+        self.weight_mode = weight_mode
+        self.w_max = w_max
+        self.manifest = self._load_manifest(manifest_path)
         self.img_dataset_path = img_dataset_path
         self.feature_paths = self._extract_feature_paths(dataset_path, split_path, training)
         self.transform = transforms.Compose([transforms.ToTensor(), ])
@@ -87,6 +116,65 @@ class Dataset(Dataset):
         # print(feature_paths)
         return feature_paths
 
+    def _load_manifest(self, manifest_path):
+
+        """ Load nexar_tta_manifest.csv into {clip_id: row}.
+
+        The manifest stores facts (toa_frame, n_frames, fps), never targets, so
+        the horizon and the weighting stay runtime flags. Returns None when no
+        manifest is given, in which case TTA targets are not produced.
+
+        """
+
+        if not manifest_path:
+            return None
+        if not os.path.isfile(manifest_path):
+            raise FileNotFoundError(
+                f"TTA manifest not found: {manifest_path}. "
+                f"Generate it with tools/make_nexar_tta_manifest.py")
+
+        manifest = {}
+        with open(manifest_path, newline="") as f:
+            for row in csv.DictReader(f):
+                manifest[row["clip_id"]] = {
+                    "label": int(row["label"]),
+                    "n_frames": int(row["n_frames"]),
+                    "fps": float(row["fps"]),
+                    "toa_frame": int(row["toa_frame"]),
+                    "toa_source": row["toa_source"],
+                }
+        return manifest
+
+    def _get_tta(self, clip_id, n_frames, curr_vid_label):
+
+        """ Per-frame TTA target and loss weight for one clip.
+
+        Falls back to the trim convention (impact on the final frame) when the
+        clip is absent from the manifest, so a stale manifest degrades to the
+        documented default rather than crashing mid-epoch.
+
+        """
+
+        if self.manifest is None:
+            zeros = torch.zeros(n_frames, dtype=torch.float32)
+            return zeros, zeros
+
+        row = self.manifest.get(clip_id)
+        if row is None:
+            toa_frame = n_frames - 1 if curr_vid_label > 0 else -1
+            fps = self.fps
+        else:
+            toa_frame, fps = row["toa_frame"], row["fps"]
+            if row["label"] != curr_vid_label:
+                raise ValueError(
+                    f"{clip_id}: manifest label {row['label']} disagrees with "
+                    f"the filename rule {curr_vid_label}")
+
+        y = tta_targets(n_frames, toa_frame, curr_vid_label,
+                        fps, self.horizon, self.censor)
+        w = tta_weights(y, self.horizon, self.w_max, self.weight_mode)
+        return torch.from_numpy(y), torch.from_numpy(w)
+
     def _frame_number(self, feat_path):
 
         """ Function to extract the frame number from the input
@@ -97,7 +185,7 @@ class Dataset(Dataset):
         Integer of the frame number (temporal position of a frame in a video)
 
         """
-        return int(feat_path.split('/')[-1].split('.mat')[0].split('_')[-1])
+        return int(_path_parts(feat_path)[-1].split('.mat')[0].split('_')[-1])
 
     def _get_distances(self, a, b, p):
         return torch.abs(((b[1] - a[1])*p[0] - (b[0] - a[0])*p[1] + b[0]*a[1] - b[1]*a[0]) / torch.sqrt(torch.pow(b[1] - a[1], 2) + torch.pow(b[0] - a[0], 2)))
@@ -118,7 +206,8 @@ class Dataset(Dataset):
     def __getitem__(self, index):
 
         feature_path = self.feature_paths[index % (len(self))]
-        video_name = feature_path.split('/')[-1][:-4]
+        parts = _path_parts(feature_path)
+        video_name = parts[-1][:-4]
         # print(video_name)
 
         # Load the data.npy (for features) and det.npy (for bounding boxes) files
@@ -131,26 +220,30 @@ class Dataset(Dataset):
         # all_bbox = all_bbox[self.start_frame:, :, :]
         
         # curr_vid_label = int(all_data['labels'][1])
-        if "neg" in feature_path.split('/')[-1]:
+        if "neg" in parts[-1]:
             curr_vid_label = 0
         else:
             curr_vid_label = 1
-            
+
         if curr_vid_label > 0:
             # curr_toa = self.get_toa_all(video_name)
             curr_toa = self.n_frames             # 45
         else:
             curr_toa = self.n_frames + 1
 
+        # Per-frame time-to-accident targets and loss weights (regression head).
+        # curr_toa above is left alone: eval_utils.evaluation() still needs it.
+        file_name = parts[-1].split(".")[0]
+        tta, w_tta = self._get_tta(file_name, all_feat.shape[0], curr_vid_label)
+
         # Reading frame (i3d) features for the frames
-        # print("file_name in dataloader: ", feature_path.split('/')[-1].split(".")[0])
-        file_name = feature_path.split('/')[-1].split(".")[0]
+        split_dir = parts[-2]
         if curr_vid_label > 0:
-            img_file = os.path.join(self.img_dataset_path, feature_path.split('/')[-2], "positive",
-                                    feature_path.split('/')[-1].split(".")[0] + '.npy')
+            img_file = os.path.join(self.img_dataset_path, split_dir, "positive",
+                                    file_name + '.npy')
         else:
-            img_file = os.path.join(self.img_dataset_path, feature_path.split('/')[-2], "negative",
-                                    feature_path.split('/')[-1].split(".")[0] + '.npy')
+            img_file = os.path.join(self.img_dataset_path, split_dir, "negative",
+                                    file_name + '.npy')
 
         # if curr_vid_label > 0:
         #     img_file = os.path.join(self.img_dataset_path, "positive",
@@ -167,11 +260,11 @@ class Dataset(Dataset):
 
         # Reading frame stats file
         if curr_vid_label > 0:
-            frame_stats_file = os.path.join(self.frame_stats_path, feature_path.split('/')[-2], "positive",
-                                            feature_path.split('/')[-1].split(".")[0] + '.npy')
+            frame_stats_file = os.path.join(self.frame_stats_path, split_dir, "positive",
+                                            file_name + '.npy')
         else:
-            frame_stats_file = os.path.join(self.frame_stats_path, feature_path.split('/')[-2], "negative",
-                                            feature_path.split('/')[-1].split(".")[0] + '.npy')
+            frame_stats_file = os.path.join(self.frame_stats_path, split_dir, "negative",
+                                            file_name + '.npy')
         # if curr_vid_label > 0:
         #     frame_stats_file = os.path.join(self.frame_stats_path, "positive",
         #                                     feature_path.split('/')[-1].split(".")[0] + '.npy')
@@ -307,7 +400,7 @@ class Dataset(Dataset):
                 video_adj_list += [[i - j, i]]  # adding previous ref_interval neighbors
         video_adj_list = torch.Tensor(video_adj_list).permute((1, 0)).long()
 
-        return data.x, data.edge_index, data.y, all_img_feat, video_adj_list, edge_embeddings, temporal_adj_list, obj_vis_feat, num_objs_list, curr_toa, file_name
+        return data.x, data.edge_index, data.y, all_img_feat, video_adj_list, edge_embeddings, temporal_adj_list, obj_vis_feat, num_objs_list, curr_toa, file_name, tta, w_tta
 
     def __len__(self):
         return len(self.feature_paths)

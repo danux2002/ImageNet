@@ -6,11 +6,15 @@ from torch_geometric.nn import TransformerConv, InstanceNorm
 from torch.nn import TransformerEncoder, TransformerEncoderLayer, MultiheadAttention
 
 class Img_Trans_Multi_Graph_Net(nn.Module):
-    def __init__(self, input_dim=2048, embedding_dim=128, img_feat_dim=2048, num_classes=2):
+    def __init__(self, input_dim=2048, embedding_dim=128, img_feat_dim=2048, num_classes=2,
+                 causal_mask=False):
         super(Img_Trans_Multi_Graph_Net, self).__init__()
 
         self.embedding_dim = embedding_dim
         self.num_heads = 4
+        # False (default) = original behaviour: only the is_causal=True hint, no explicit mask.
+        # True = also pass an explicit causal mask to the transformer and the attention branch.
+        self.causal_mask = causal_mask
 
         # -----------------------
         # Image feature projection
@@ -93,12 +97,18 @@ class Img_Trans_Multi_Graph_Net(nn.Module):
         # -----------------------
         img_feat_proj = self.img_fc(img_feat).unsqueeze(0)  # (1, seq_len, d_model)
 
+        seq_len = img_feat_proj.shape[1]
+        attn_mask = None
+        if self.causal_mask:
+            attn_mask = torch.triu(torch.ones(seq_len, seq_len, dtype=torch.bool,
+                                              device=img_feat.device), diagonal=1)
+
         # -----------------------
         # Single causal Transformer
         # -----------------------
-        img_feat_trans = self.temporal_transformer(img_feat_proj, is_causal=True)
+        img_feat_trans = self.temporal_transformer(img_feat_proj, mask=attn_mask, is_causal=True)
         img_feat_trans = sanitize(img_feat_trans, "img_feat_trans")
-	
+
         img_feat_trans = self.fusion_fc(img_feat_trans.squeeze(0))  # fusion after transformer
         img_feat_trans = sanitize(img_feat_trans, "img_feat_trans fc")
 
@@ -109,6 +119,7 @@ class Img_Trans_Multi_Graph_Net(nn.Module):
             img_feat_trans.unsqueeze(0),  # Q
             img_feat_trans.unsqueeze(0),  # K
             img_feat_trans.unsqueeze(0),  # V
+            attn_mask=attn_mask,
             is_causal=True
         )
         img_feat_attn = img_feat_attn.squeeze(0)
@@ -136,6 +147,26 @@ class Img_Trans_Multi_Graph_Net(nn.Module):
         probs = self.softmax(logits)
 
         return logits, probs
+
+class Img_Trans_Multi_Graph_Net_TTA(Img_Trans_Multi_Graph_Net):
+    """VAGNet with a regression head: FC 256 -> 1 -> softplus.
+
+    Predicts time-to-accident in seconds (>= 0) for every frame. Reuses the parent's
+    whole backbone; only the final 2-way softmax is replaced. forward() keeps the
+    (logits, probs) return signature of the classifiers, both being the (T,) TTA
+    prediction, so the training code can stay shape-compatible.
+    """
+
+    def __init__(self, input_dim=2048, embedding_dim=128, img_feat_dim=2048, num_classes=1,
+                 causal_mask=False):
+        super().__init__(input_dim=input_dim, embedding_dim=embedding_dim,
+                         img_feat_dim=img_feat_dim, num_classes=1, causal_mask=causal_mask)
+
+    def forward(self, *args, **kwargs):
+        raw, _ = super().forward(*args, **kwargs)          # (T, 1) pre-activation
+        tta = F.softplus(raw).squeeze(-1)                  # (T,) seconds, >= 0
+        return tta, tta
+
 
 # Ablation 1 - Keeping only the Transformer
 class Img_Trans_Net(nn.Module):
