@@ -1,6 +1,8 @@
 # Plan A: distilling VideoMAE-V2 into MoViNet
 
-**Owner:** person A · **Branch:** `kd/movinet` · **Folder:** `kd/movinet/` · **Notebook:** `notebooks/kd_movinet_kaggle.ipynb`
+**Owner:** person A · **Branch:** `gayashan/Knowladge-dist` · **Folder:** `kd/movinet/` · **Notebook:** `notebooks/kd_movinet_kaggle.ipynb`
+
+**Status:** implemented. For how to run it, see [kd/movinet/README.md](../../kd/movinet/README.md).
 
 Before you start, read [KD_SHARED_CONTRACT.md](KD_SHARED_CONTRACT.md). It fixes the data, split, loss, I/O shape, and report table. Plan B, which covers MobileViTv3, runs in parallel and shares no files with this one.
 
@@ -42,12 +44,14 @@ net = MoViNet(_C.MODEL.MoViNetA0, causal=True, pretrained=True)   # num_classes=
 
 | File | Content |
 |---|---|
+| `prepare.py` | Step 2 as one command: pairing report → `pairs.csv`, the KD split, and `teacher_stats.npz`. |
+| `teacher_check.py` | The contract §10 pre-check: re-runs VideoMAE-V2 on 3 clips and compares the result with the stored `.npy`. |
 | `data.py` | `pair_clips(mp4_root, feat_root)` builds the pairing and its report. `make_kd_split(seed=42)` writes the split from contract §4. `NexarKDClips` is the Dataset: it decodes 50 frames, squash-resizes to 172², and returns `(uint8 (50,H,W,3), float32 (50,768), relpath)`. It has an optional `cache_dir`. |
 | `model.py` | `MoViNetStudent`: backbone, per-frame pooling, and projection head. It also implements `forward_stream(frame)`. |
 | `losses.py` | `TeacherStats` loads and saves `teacher_stats.npz`. `kd_loss()` implements the cosine + λ·MSE loss from contract §5. |
 | `train.py` | The training loop: CLI args, AMP, the two-phase schedule, val metrics, cosine by frame index, `best.pt` / `last.pt`, and `--resume`. |
 | `export.py` | Writes `(50,768)` float32 `.npy` files for all clips into the teacher tree (contract §7). |
-| `profile.py` | Reports params, GFLOPs per frame, and streaming FPS on GPU and CPU. |
+| `profile_speed.py` | Reports params, GFLOPs per frame, and streaming FPS on GPU and CPU (and for the teacher with `--teacher`). The name avoids shadowing Python's stdlib `profile` module. |
 | `tests_causal.py` | The causality test, the stream-vs-full test, and the overfit test (section 6). |
 
 ## 5. Steps
@@ -73,7 +77,8 @@ frames uint8 (B,50,172,172,3) → float [0,1] → (B,3,50,172,172)
   → ŝ = ŝ_norm * std + mean   (teacher scale, used for cosine and export)
 ```
 - **Per-frame features:** the port's forward pass ends with a global (temporal) pool. Call the backbone's sub-modules directly (`conv1 → blocks → conv7`) or register a forward hook on the last conv block, so you get the map **before** temporal pooling. Keep the causal SE and buffers the port uses.
-- **If T' ≠ 50** because some layer strides in time: first look for a config switch that removes the temporal stride. If there is none, use the **sliding-window fallback**. For each frame *t*, feed the 16-frame causal window ending at *t*, with the first frame repeated as padding, exactly as the teacher did. Take the pooled feature and run it through the same head. This is about 50× more compute per clip in training, so use it only if necessary.
+- **T' = 50 is guaranteed.** The port raises an error for any temporal stride ≠ 1 in `tf_like` mode, which the pretrained models use. So the sliding-window fallback is not needed.
+- **Causal buffers are stateful.** With `causal=True`, every temporal conv and the cumulative SE keep an `activation` buffer across forward calls. `MoViNetStudent.forward_norm()` therefore calls `reset()` before every clip batch. Because of this state, **do not use gradient checkpointing**; if memory runs out, lower the batch size or use `--accum`.
 - **Streaming mode (`forward_stream`):** use `causal=True` so the model keeps activation buffers. Feed one frame `(B,3,1,H,W)` at a time and call `net.clean_activation_buffers()` before every new video.
 
 ### Step 4: Training (`train.py`)
@@ -83,7 +88,7 @@ frames uint8 (B,50,172,172,3) → float [0,1] → (B,3,50,172,172)
 | Phase 1 | Epoch 1: backbone frozen, head lr 1e-3 |
 | Phase 2 | Epochs 2–30: everything trainable, backbone lr 1e-4, head lr 1e-3 |
 | Schedule | 1-epoch linear warm-up, then cosine decay to 1e-6 |
-| Batch | 4 clips (= 200 frames). Use grad accumulation if memory is short; turn on gradient checkpointing if OOM |
+| Batch | 4 clips (= 200 frames). If memory is short, lower `--batch` and raise `--accum`. No gradient checkpointing (stateful causal buffers) |
 | Precision | AMP (fp16 autocast + GradScaler); compute the loss in fp32 |
 | BatchNorm | Keep in train mode at batch 4. If the val cosine is noisy, freeze the BN statistics in phase 2 |
 | Checkpointing | `last.pt` every epoch, `best.pt` on the best KD-val cosine; `--resume last.pt` |
@@ -101,7 +106,7 @@ Run these before trusting any number.
 1. `python kd/movinet/export.py --ckpt best.pt --out /kaggle/working/kd_movinet/feat_A0/` runs over all clips (training and testing). Verify 5 random files (contract §7).
 2. Publish the export folder as the Kaggle dataset `nexar-student-feat-movinet-a0`.
 3. Stage 2: run the teacher's `train_nexar.py --tta 1 ...` command unchanged, except `--img_dataset_path` points at the export (contract §8).
-4. `profile.py`: params, GFLOPs per frame, and streaming FPS on GPU and CPU.
+4. `profile_speed.py`: params, GFLOPs per frame, and streaming FPS on GPU and CPU.
 5. Fill the MoViNet row of the report table (contract §9). Save it as `kd/movinet/RESULTS.md`, along with the cosine-by-frame plot and training curves.
 
 ### Step 7: Ablations (only if time allows; in this order)
@@ -118,14 +123,14 @@ Run these before trusting any number.
 - [ ] `best.pt` saved, with the KD-val cosine reported (aim for > 0.85 as a first bar).
 - [ ] Export dataset published, and its Stage-2 run done with the teacher's exact flags.
 - [ ] MoViNet row of the report table filled in `kd/movinet/RESULTS.md`.
-- [ ] Code and notebook pushed to `kd/movinet`, with no edits outside `kd/movinet/`, `notebooks/kd_movinet_kaggle.ipynb`, or `kd_splits/`.
+- [ ] Code and notebook pushed to `gayashan/Knowladge-dist`, with no edits outside `kd/movinet/`, `notebooks/kd_movinet_kaggle.ipynb`, or `kd_splits/`.
 
 ## 7. Risks and what to do
 
 | Risk | Mitigation |
 |---|---|
 | A0-stream weights missing in the port | Use A1-stream (same 172² input) and note it in the results |
-| Backbone downsamples time (T' < 50) | Look for a config switch; otherwise use the sliding 16-frame window fallback (step 3) |
+| Causal buffers leak between clips | `forward_norm()` resets them; the causality and stream tests catch mistakes |
 | Input range or layout wrong, so features are poor | Use the step 1 top-5 check to decide between [0,1] and mean/std |
 | Low cosine on early frames | Expected, because the teacher padded those windows. Report the cosine-by-frame curve; don't over-tune for it |
 | CPU decoding is the bottleneck | `cache_dir` with uint8 frames; `num_workers=4`, `persistent_workers=True` |
