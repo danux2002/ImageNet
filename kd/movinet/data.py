@@ -48,20 +48,30 @@ def cls_of(rel):
     return "negative" if "neg" in low[-1] else "positive"
 
 
+def _norm_stem(stem):
+    """Clip id without a trailing -neg/_neg marker, so 'train/negative/00012.mp4' (video side)
+    and 'training/negative/00012-neg.npy' (feature side) get the same key."""
+    low = stem.lower()
+    for suf in ("-neg", "_neg"):
+        if low.endswith(suf):
+            return stem[: -len(suf)]
+    return stem
+
+
 def _index_tree(root, exts):
-    """{(split, stem): relpath_with_ext} for every file under root with one of exts."""
+    """{(split, cls, normalised_id): relpath_with_ext} for every file under root with one of exts."""
     out, dup = {}, []
     for dirpath, _, files in os.walk(root):
         for f in files:
             if not f.lower().endswith(exts):
                 continue
             rel = os.path.relpath(os.path.join(dirpath, f), root).replace("\\", "/")
-            key = (split_of(rel), os.path.splitext(f)[0])
+            key = (split_of(rel), cls_of(rel), _norm_stem(os.path.splitext(f)[0]))
             if key in out:
                 dup.append(rel)
             out[key] = rel
     if dup:
-        print(f"WARNING: {len(dup)} duplicate (split, id) keys under {root}, e.g. {dup[:3]}")
+        print(f"WARNING: {len(dup)} duplicate (split, class, id) keys under {root}, e.g. {dup[:3]}")
     return out
 
 
@@ -93,7 +103,7 @@ def pair_clips(mp4_root, feat_root, out_csv=None, check_frames=True, n_frames=N_
         fpath = os.path.join(feat_root, frel)
         vpath = os.path.join(mp4_root, vids[k])
         arr = np.load(fpath, mmap_mode="r")
-        row = dict(rel=rel, split=split_of(frel), cls=cls_of(frel), video=vpath, feat=fpath,
+        row = dict(rel=rel, split=k[0], cls=k[1], video=vpath, feat=fpath,
                    feat_shape="x".join(map(str, arr.shape)), n_video_frames=-1, video_fps=-1.0)
         problems = []
         if arr.shape != (n_frames, FEAT_DIM):
@@ -109,6 +119,8 @@ def pair_clips(mp4_root, feat_root, out_csv=None, check_frames=True, n_frames=N_
 
     # ---- report
     print(f"videos found: {len(vids)}   teacher .npy found: {len(feats)}   paired: {len(keys)}")
+    print("example video path  :", next(iter(vids.values()), None))
+    print("example feature path:", next(iter(feats.values()), None))
     cnt = Counter((r["split"], r["cls"]) for r in rows)
     for s in ("training", "testing", "unknown"):
         for c in ("positive", "negative"):
