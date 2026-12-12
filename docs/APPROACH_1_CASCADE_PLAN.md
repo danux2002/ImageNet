@@ -110,7 +110,7 @@ Each step says what to do, why, and how to know it worked. Section numbers refer
 * An anticipation model must not see the future. The probe perturbs the last frame and measures how much frames 0 to 48 change, through the whole network.
 * **Known risk:** PyG `InstanceNorm` normalises over all 50 frames, so it can leak the future into earlier frames. The notebook offers `CAUSAL_NORM = True` (per-frame `LayerNorm`, which has no parameters either, so checkpoints stay key-compatible) and `CAUSAL_MASK = True`. The repo's original path is probed for comparison.
 * **Done when** your configuration shows a change near `1e-6` or smaller for both gate and TTA. If not, do not report anticipation numbers.
-* Not verified yet: I could not run torch locally, so what the probe prints is **unknown until you run it**.
+* **Measured (torch 2.15 CPU, random features):** explicit mask + `InstanceNorm` still leaks the future (gate output changes by about `1e-2`, TTA by about `1e-3`). Explicit mask + per-frame `LayerNorm` gives exactly `0.0` for both. The repo's original hint-only path (`causal_mask=False`) does not even run on that torch version: it raises `RuntimeError: Need attn_mask if specifying the is_causal hint`. So keep `CAUSAL_MASK = True` and `CAUSAL_NORM = True` (the notebook defaults). Re-check the table on Kaggle's torch version.
 
 ### Step 5. Train in three stages (Sections 6 and 8)
 * **Stage A, gate:** train backbone + gate with cross-entropy. Result = the detection baseline under the same protocol.
@@ -118,6 +118,7 @@ Each step says what to do, why, and how to know it worked. Section numbers refer
 * **Stage C, joint (optional):** unfreeze all, small learning rate for the backbone. `L = L_gate + LAMBDA_TTA * L_tta`.
 * Details that matter: a clip with no eligible frames adds **no** regression term (no dummy target); the last partial accumulation group is stepped (the repo trainer drops it); non-finite losses are skipped and counted.
 * **Why staged:** the proposal cites gradient conflict when two objectives train together from scratch.
+* **Epoch selection (all on validation):** stage A keeps the epoch with the best **frame-level AP** of `p(hazard)` against the gate target; stage B the lowest oracle MAE; stage C the lowest validation total loss. Stage A does not use the repo's clip-level AP, because `evaluation()` cannot build a P-R curve when every positive clip is detected at every threshold (it raised `IndexError` in the local runs), which would make the score NaN.
 * **Done when** the stage-A gate loss falls, the stage-B regression loss falls, and `skipped_nonfinite` stays 0.
 
 ### Step 6. Pick the gate threshold on validation (Section 9)
@@ -130,7 +131,8 @@ Report these together, with the config printed next to them:
 
 | Block | Meaning |
 |---|---|
-| Gate, clip level | AP / mTTA / TTA@R80 from the repo's `evaluation()` on `p(hazard)` |
+| Gate, clip level | AP / mTTA / TTA@R80 from the repo's `evaluation()` on `p(hazard)` (NaN when it cannot build a curve) |
+| Gate, frame AP | threshold-free AP of `p(hazard)` against the gate target |
 | Gate, frame level | precision / recall / F1 against the horizon gate target, false alarms, mean alarm lead time |
 | Oracle regression | MAE / RMSE / R2 on true hazard frames, plus MAE for 0 to 1 s, 1 to 2 s (and 2 to `H` s if `H > 2`) |
 | End-to-end gated | the same errors on emitted hazard frames, plus **coverage**, **missed hazard frames** and **false-alarm frames** |
@@ -151,7 +153,7 @@ Same split, horizon and features: (1) detection baseline = stage A alone; (2) Ap
 5. **Two training positives skipped** (`00336`, `00383`) by the extraction notebook, reason unrecorded. Ask the supervisors.
 6. **MSE or Huber?** The proposal text names MSE for Approach 1 and Huber for Approach 2. The notebook defaults to Huber for comparability and lets you switch (`REG_LOSS`).
 7. **Gate AP on positive clips with `H < 5`:** `evaluation()` treats *every* frame of a positive clip as positive, so an alarm 3 s before impact counts as a correct detection there, while the frame-level metrics count it as a false alarm. Both are reported on purpose; say which one you mean.
-8. **Not tested locally.** Torch cannot be imported in this environment. The numpy parts (gate target, masks, metrics, threshold logic) were run on synthetic data; the model, training and Kaggle cells were only syntax-checked and reviewed. Expect to fix small issues on the first Kaggle run.
+8. **What has and has not been run.** The notebook's code cells were executed end to end, in order, on **synthetic** Nexar-style features (200 clips with a learnable ramp, CPU torch 2.15, `H = 5` and `H = 2`, all three stages, test report written). That verified the plumbing: shapes, `None` handling, the gated path equal to the offline rebuild, loss masking, no non-finite losses, threshold sweep, saving. It says **nothing** about real accuracy: on this synthetic data the `H = 2` run reached gate F1 0.97 and MAE 0.09, and the `H = 5` run overfit stage A within a few epochs. Not yet done: the Kaggle clone, the real Nexar features (none are in this checkout), Step 2 on real data, and any real-data number. The only cells that were swapped out for the local run are the clone and pip cell.
 
 ## Part 6. File and ownership map
 
@@ -167,9 +169,10 @@ Later, once the experiment is valid: move `CascadeNet`, `gate_targets` and the m
 
 ## Part 7. Completion checklist
 
-- [ ] Smoke run completes on Kaggle; all asserts pass.
+- [x] Notebook code cells run end to end on synthetic data (local CPU), `H = 5` and `H = 2`.
+- [ ] Smoke run completes on Kaggle on the real features; all asserts pass.
 - [ ] Gate boundary understood and tested (`H` is not a hazard, `H - 1/fps` is, impact is).
-- [ ] Causality probe passes for the chosen configuration.
+- [x] Causality probe passes for mask + per-frame LayerNorm on random input (exactly 0.0); [ ] re-check on Kaggle.
 - [ ] Validation split disjoint from train and test; test untouched during tuning.
 - [ ] Stage A gate trained; baseline numbers saved.
 - [ ] Stage B regression trained on ground-truth hazard frames only.
