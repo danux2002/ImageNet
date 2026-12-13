@@ -5,9 +5,11 @@ Fill this in from the Kaggle run (notebook section 13 prints the row). Same colu
 | Model | Variant | KD-val cos ↑ | KD-val MSE (norm) ↓ | MAE ↓ | RMSE ↓ | R² ↑ | MAE 0–1 s | MAE 1–2 s | MAE 2–H s | AP ↑ | mTTA ↑ | Params (M) | GFLOPs / frame | FPS GPU | FPS CPU |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | MobileViTv3 (v1, run 1) | S | 0.7031 | 0.7673 | | | | | | | | | 9.89 | 1.87 | 114 | 12.6 |
-| MobileViTv3 (v2) | S | | | | | | | | | | | 10.39 | 1.87 | | |
+| MobileViTv3 (v2) | S | 0.7155 | 0.7376 | | | | | | | | | 10.39 | 1.87 | 93 | 12.4 |
 
 GPU used for FPS: Tesla T4 (fp32; fp16 autocast was slower at batch 1: 83.8). CPU: Kaggle, 4 threads, fp32. Batch 1, streaming, 20 warm-up iterations discarded.
+
+Executed notebooks: [run 1 (v1)](../../notebooks/kd_mobilevitv3_runs/run1_v1.ipynb) and [run 2 (v2)](../../notebooks/kd_mobilevitv3_runs/run2_v2.ipynb).
 
 ## Setup (record for the report)
 
@@ -34,6 +36,13 @@ Run 1 (v1 architecture: GAP → FC → 2-layer LSTM → head):
 
 Reading: the per-frame pooled vector carries the scene, but not the motion the (fine-tuned) teacher encodes over its 16-frame window. The gap is largest for test positives (accidents = motion).
 
+**Run 2 (v2, `--arch v2`):**
+- Best KD-val cos **0.7155**, normalized MSE **0.7376**, at epoch 13 using EMA weights (versus v1 0.7031 / 0.7673 at epoch 18).
+- Export student-vs-teacher cos: train neg 0.841 / pos 0.825; test neg 0.765 / pos 0.700. All 2,842 clips were exported; causality and stream/full equivalence checks passed.
+- Profile: Tesla T4 fp32 **93.4 FPS** (reported as 93 in the table; fp16 autocast 72.0 FPS); CPU, 4 threads, fp32 **12.4 FPS**. Model size 10.39 M parameters and 1.871 GFLOPs/frame.
+- Validation cosine peaks around epoch 13 and then declines while training cosine continues upward, indicating overfitting after the selected checkpoint. The teacher diagnostic's previous-frame-copy reference is 0.9079 cosine, showing strong temporal redundancy in these targets; it is a teacher-only diagnostic, not student performance.
+- Stage 2 was not run, so accident/TTC metrics are intentionally blank. `RUN_PRECHECK = False` in this run; the earlier teacher pre-check failed (see setup table), so these results measure imitation of the attached feature dataset and do not validate its alignment with the intended frozen VideoMAEv2-Base teacher.
+
 v2 changes (`--arch v2`, default):
 1. A gated causal temporal shift (online TSM) before each block of layer_2..layer_5, on 1/8 of the channels and on the residual branch only. The gates start at zero, so v2 starts exactly as the ImageNet model. It stays causal and streamable.
 2. LayerNorm on the pooled features, plus delta input `[f_t, f_t − f_(t−1)]`.
@@ -46,8 +55,8 @@ Unchanged: loss, λ, split, stats, epochs, phases, lrs, input size.
 
 | Run | KD-val cos | MSE (norm) | best epoch | notes |
 |---|---|---|---|---|
-| v1 | 0.7031 | 0.7673 | 18 | |
-| v2 | | | | |
+| v1 | 0.7031 | 0.7673 | 18 | [run notebook](../../notebooks/kd_mobilevitv3_runs/run1_v1.ipynb) |
+| v2 | 0.7155 | 0.7376 | 13 (EMA) | [run notebook](../../notebooks/kd_mobilevitv3_runs/run2_v2.ipynb); Stage 2 not run |
 
 ## Plots
 - `cos_by_frame.png`: KD-val cosine by frame index (early frames use padded teacher windows)
