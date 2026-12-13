@@ -11,6 +11,15 @@ Preprocessing facts (verified against the pinned cvnets code AND the checkpoint,
 sanity_check.py): cvnets at d38a116 reads images with cv2.imread and never converts BGR->RGB,
 and only divides by 255 (no mean/std). The released v3 checkpoints therefore expect **BGR in
 [0,1]**. The student interface takes RGB (contract §3), so the encoder flips channels inside.
+
+Optional causal temporal shift (v2 student, `enable_temporal_shift`): before every block of
+layer_2..layer_5 a 1/frac slice of the channels is mixed with the same channels of the PREVIOUS
+frame through a learned per-channel gate (zero-initialised, so the pretrained network is
+unchanged at the start). This is the online/uni-directional variant of TSM (Lin et al., 2019):
+it gives the 2D encoder motion cues while staying strictly causal and streamable (one cached
+activation slice per block). Shifting is placed on the residual branch only, so the identity
+path keeps the current frame. The ImageNet checkpoint still strict-loads (the gates live in
+`encoder.shifts`, outside `encoder.net`).
 """
 import os
 import sys
@@ -117,6 +126,43 @@ class _TimmWrap(nn.Module):
 
 
 # --------------------------------------------------------------------------------------
+# causal temporal shift
+# --------------------------------------------------------------------------------------
+class CausalShift(nn.Module):
+    """Gated uni-directional shift of the first C//frac channels from frame t-1 into frame t.
+
+    clip mode   : x (B*T, C, H, W) with T given; frame 0 uses itself as "previous" (like the
+                  teacher's first-frame padding), so the first frame is unchanged.
+    stream mode : x (B, C, H, W), prev = the slice cached from the previous frame (None at t=0).
+    Returns (y, a) where a is the slice to cache for the next frame.
+    """
+
+    def __init__(self, channels: int, frac: int = 8):
+        super().__init__()
+        self.n = max(1, channels // frac)
+        self.gate = nn.Parameter(torch.zeros(self.n))
+
+    def forward(self, x: torch.Tensor, T: Optional[int] = None, prev: Optional[torch.Tensor] = None):
+        a = x[:, :self.n]
+        if T is not None:
+            a5 = a.unflatten(0, (-1, T))
+            p = torch.cat([a5[:, :1], a5[:, :-1]], 1).flatten(0, 1)
+        else:
+            p = a if prev is None else prev
+        g = self.gate.to(a.dtype).view(1, -1, 1, 1)
+        return torch.cat([a + g * (p - a), x[:, self.n:]], 1), a
+
+
+def _block_in_channels(blk: nn.Module) -> int:
+    return next(m for m in blk.modules() if isinstance(m, nn.Conv2d)).in_channels
+
+
+def _is_residual(blk: nn.Module) -> bool:
+    from kd.mobilevitv3.vendor.mobilevitv3 import InvertedResidual, MobileViTv3Block
+    return isinstance(blk, MobileViTv3Block) or (isinstance(blk, InvertedResidual) and blk.use_res_connect)
+
+
+# --------------------------------------------------------------------------------------
 # the encoder used by the student
 # --------------------------------------------------------------------------------------
 class MobileViTv3Encoder(nn.Module):
@@ -131,6 +177,39 @@ class MobileViTv3Encoder(nn.Module):
         self.variant = variant
         self.channel_order = channel_order
         self.grad_checkpoint = False
+        self.shifts = None          # nn.ModuleDict {stage index: ModuleList[CausalShift per block]}
+        self.shift_frac = 0
+
+    # ---------------------------------------------------------------- temporal shift
+    SHIFT_STAGES = (2, 3, 4, 5)     # layer_2 .. layer_5 (stage 0 = conv_1, 1 = layer_1, 6 = conv_1x1_exp)
+
+    def enable_temporal_shift(self, frac: int = 8) -> int:
+        """Insert zero-gated causal shifts before every block of layer_2..layer_5. Returns #modules."""
+        if self.route != "vendor":
+            raise ValueError("temporal shift is implemented for route=vendor only")
+        stages = self.stage_list()
+        self.shifts = nn.ModuleDict({
+            str(i): nn.ModuleList([CausalShift(_block_in_channels(b), frac) for b in stages[i]])
+            for i in self.SHIFT_STAGES})
+        self.shift_frac = frac
+        return sum(len(v) for v in self.shifts.values())
+
+    def shift_modules(self) -> List[CausalShift]:
+        return [] if self.shifts is None else [m for v in self.shifts.values() for m in v]
+
+    def shift_params_of_stages(self, idxs) -> List[nn.Parameter]:
+        if self.shifts is None:
+            return []
+        return [p for i in idxs if str(i) in self.shifts for p in self.shifts[str(i)].parameters()]
+
+    def _run_shift_stage(self, stage, shifts, x, T, prevs, new_cache):
+        for j, blk in enumerate(stage):
+            xs, a = shifts[j](x, T, None if prevs is None else prevs[j])
+            if new_cache is not None:
+                new_cache.append(a)
+            y = blk(xs)
+            x = y + (x - xs) if _is_residual(blk) else y   # shift only on the residual branch
+        return x
 
     def stage_list(self) -> List[nn.Module]:
         return list(self.net.stages()) if hasattr(self.net, "stages") else [
@@ -147,17 +226,40 @@ class MobileViTv3Encoder(nn.Module):
     def _prep(self, x: torch.Tensor) -> torch.Tensor:
         return x.flip(1) if self.channel_order == "bgr" else x
 
-    def feature_map(self, x: torch.Tensor) -> torch.Tensor:
+    def feature_map(self, x: torch.Tensor, T: Optional[int] = None, stream: bool = False,
+                    cache: Optional[list] = None):
+        """x (N,3,H,W). Shifts are active when T is given (N = B*T, clip mode) or stream=True
+        (N = B, one frame; `cache` = list returned by the previous call, None at t=0).
+        Returns the feature map, or (feature map, new cache) when stream=True."""
         x = self._prep(x)
-        for s in self.stage_list():
-            if self.grad_checkpoint and self.training and torch.is_grad_enabled():
-                x = checkpoint(s, x, use_reentrant=False)
+        use_shift = self.shifts is not None and (T is not None or stream)
+        new_cache = [] if stream else None
+        k = 0
+        for i, s in enumerate(self.stage_list()):
+            if use_shift and str(i) in self.shifts:
+                sh = self.shifts[str(i)]
+                prevs = None
+                if stream and cache is not None:
+                    prevs = cache[k:k + len(sh)]
+                k += len(sh)
+                fn = (lambda inp, s=s, sh=sh, prevs=prevs:
+                      self._run_shift_stage(s, sh, inp, None if stream else T, prevs, new_cache))
             else:
-                x = s(x)
-        return x
+                fn = s
+            if self.grad_checkpoint and self.training and torch.is_grad_enabled() and not stream:
+                x = checkpoint(fn, x, use_reentrant=False)
+            else:
+                x = fn(x)
+        return (x, new_cache) if stream else x
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.feature_map(x).mean(dim=(-2, -1))
+    def forward(self, x: torch.Tensor, T: Optional[int] = None) -> torch.Tensor:
+        return self.feature_map(x, T=T).mean(dim=(-2, -1))
+
+    @torch.no_grad()
+    def forward_stream(self, x: torch.Tensor, cache: Optional[list] = None):
+        """one frame (B,3,H,W) -> ((B,C) pooled features, new shift cache)."""
+        fm, cache = self.feature_map(x, stream=True, cache=cache)
+        return fm.mean(dim=(-2, -1)), cache
 
     @torch.no_grad()
     def classify(self, x: torch.Tensor) -> torch.Tensor:

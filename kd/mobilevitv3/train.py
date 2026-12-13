@@ -9,6 +9,15 @@ Each parameter group gets a 1-epoch linear warm-up at the start of each of its s
 cosine decay to min_lr by the end of the segment. The head has one segment over all epochs.
 BatchNorm statistics stay frozen once the backbone is unfrozen.
 
+v2 defaults (after the first Kaggle run: train cos 0.85 vs KD-val 0.70, i.e. over-fitting and
+weak late-frame/motion features): causal temporal shift in the encoder (--shift 8), LayerNorm +
+delta features (--feat_norm 1 --delta 1), residual LSTM (--residual 1), dropout 0.2 + LSTM
+dropout 0.2, and an EMA of the weights (--ema 0.998). Each epoch evaluates the raw and the EMA
+weights on KD-val and keeps the better as best.pt (checkpoint selection = KD-val cosine, as in
+the contract). Reproduce the v1 run with --arch v1.
+Shift gates (zero-initialised) get their own lr (--lr_shift) and no weight decay; they train
+with the stage they sit in (layer4/5 from phase 2a, layer2/3 from phase 2b).
+
 Typical Kaggle use (see notebooks/kd_mobilevitv3_kaggle.ipynb):
   python kd/mobilevitv3/train.py --mp4_root <root1> [<root2> ...] --feat_root <feat_root> \
       --backbone_ckpt <dir or .pt> --out_dir /kaggle/working/kd_mobilevitv3/run_S
@@ -66,7 +75,14 @@ def get_args(argv=None):
     m.add_argument("--temporal", default="lstm", choices=["lstm", "tx"])
     m.add_argument("--hidden", type=int, default=512)
     m.add_argument("--lstm_layers", type=int, default=2)
-    m.add_argument("--dropout", type=float, default=0.1)
+    m.add_argument("--arch", default="v2", choices=["v1", "v2"],
+                   help="defaults for the options below (v1 = first Kaggle run)")
+    m.add_argument("--dropout", type=float, default=None)
+    m.add_argument("--shift", type=int, default=None, help="causal temporal shift 1/shift channels (0 = off)")
+    m.add_argument("--feat_norm", type=int, default=None, help="LayerNorm on pooled encoder features")
+    m.add_argument("--delta", type=int, default=None, help="feed [f_t, f_t - f_t-1] to the head")
+    m.add_argument("--residual", type=int, default=None, help="z + LSTM(z)")
+    m.add_argument("--lstm_dropout", type=float, default=None)
     m.add_argument("--window", type=int, default=16)
     m.add_argument("--init_head", default="", help="load non-encoder weights from a (cached-feature) run")
 
@@ -79,10 +95,16 @@ def get_args(argv=None):
     o.add_argument("--lr_head", type=float, default=1e-3)
     o.add_argument("--lr_late", type=float, default=1e-4)
     o.add_argument("--lr_all", type=float, default=5e-5)
+    o.add_argument("--lr_shift", type=float, default=5e-3, help="lr of the shift gates (no weight decay)")
     o.add_argument("--min_lr", type=float, default=1e-6)
     o.add_argument("--wd_head", type=float, default=0.05)
     o.add_argument("--wd_backbone", type=float, default=0.01)
     o.add_argument("--lam", type=float, default=1.0, help="lambda of the normalised MSE term")
+    o.add_argument("--lam_delta", type=float, default=0.0,
+                   help="ABLATION ONLY (contract fixes the loss): + lam_delta * MSE of frame-to-frame changes")
+    o.add_argument("--color_jitter", type=float, default=0.0,
+                   help="ABLATION ONLY (contract §3): clip-consistent brightness/contrast/saturation +-x")
+    o.add_argument("--ema", type=float, default=None, help="EMA decay of the weights (0 = off; v2 default 0.998)")
     o.add_argument("--clip", type=float, default=1.0, help="grad-norm clip")
     o.add_argument("--amp", type=int, default=1)
     o.add_argument("--grad_ckpt", type=int, default=0, help="gradient checkpointing on the encoder (if OOM)")
@@ -93,7 +115,13 @@ def get_args(argv=None):
     r.add_argument("--seed", type=int, default=42)
     r.add_argument("--time_limit_h", type=float, default=11.3, help="stop cleanly before Kaggle's 12 h limit")
     r.add_argument("--log_every", type=int, default=50)
-    return p.parse_args(argv)
+    a = p.parse_args(argv)
+    from kd.mobilevitv3.model import V1_CFG, V2_CFG
+    base = dict(V1_CFG if a.arch == "v1" else V2_CFG, ema=0.0 if a.arch == "v1" else 0.998)
+    for k, v in base.items():
+        if getattr(a, k) is None:
+            setattr(a, k, v)
+    return a
 
 
 # --------------------------------------------------------------------------------------
@@ -131,7 +159,62 @@ def lrs_at(ep, a):
         return {"head": head, "late": 0.0, "early": 0.0}
     late = seg_lr(a.lr_late, ep, P1, P2, a.min_lr) if ep < P2 else seg_lr(a.lr_all, ep, P2, E, a.min_lr)
     early = seg_lr(a.lr_all, ep, P2, E, a.min_lr)
-    return {"head": head, "late": late, "early": early}
+    shift = seg_lr(a.lr_shift, ep, P1, E, a.min_lr)
+    return {"head": head, "late": late, "early": early, "shift": shift}
+
+
+class WeightEMA:
+    """Exponential moving average of all floating-point weights (shadow kept on the model device).
+    decay ramps up as min(decay, (1 + n) / (10 + n)) over the first updates."""
+
+    def __init__(self, model, decay):
+        self.decay, self.n = decay, 0
+        self.shadow = {k: v.detach().clone() for k, v in model.state_dict().items() if v.dtype.is_floating_point}
+
+    @torch.no_grad()
+    def update(self, model):
+        self.n += 1
+        d = min(self.decay, (1 + self.n) / (10 + self.n))
+        for k, v in model.state_dict().items():
+            if k in self.shadow:
+                self.shadow[k].lerp_(v.detach(), 1.0 - d)
+
+    @torch.no_grad()
+    def swap(self, model):
+        """exchange model weights <-> shadow in place (call twice to restore)."""
+        for k, v in model.state_dict().items():
+            if k in self.shadow:
+                tmp = v.detach().clone()
+                v.copy_(self.shadow[k])
+                self.shadow[k].copy_(tmp)
+
+    def state_dict(self):
+        return {"decay": self.decay, "n": self.n, "shadow": self.shadow}
+
+    def load_state_dict(self, sd):
+        self.decay, self.n = sd["decay"], sd["n"]
+        for k, v in sd["shadow"].items():
+            self.shadow[k].copy_(v)
+
+
+def color_jitter(x, strength, gen=None):
+    """x uint8 (B,T,H,W,3) -> float [0,1]; the same random brightness/contrast/saturation factors
+    for every frame of a clip (contract §3 allows only clip-consistent colour jitter, as an ablation)."""
+    x = x.float().div_(255.0)
+    B = x.shape[0]
+    r = lambda: (1.0 + (torch.rand(B, 1, 1, 1, 1, device=x.device) * 2 - 1) * strength)   # noqa: E731
+    x = x * r()                                                        # brightness
+    m = x.mean(dim=(1, 2, 3, 4), keepdim=True)
+    x = (x - m) * r() + m                                              # contrast
+    g = x.mean(dim=-1, keepdim=True)
+    x = (x - g) * r() + g                                              # saturation
+    return x.clamp_(0.0, 1.0)
+
+
+def delta_loss(s_norm, t, mean, std):
+    t_norm = (t.float() - mean) / std
+    s_norm = s_norm.float()
+    return torch.nn.functional.mse_loss(s_norm[:, 1:] - s_norm[:, :-1], t_norm[:, 1:] - t_norm[:, :-1])
 
 
 def log_versions(out_dir):
@@ -264,6 +347,7 @@ def main(argv=None):
     model = build_student(cfg, ckpt_for_backbone, stats, cvnets_src=a.cvnets_src or None)
     cfg["channel_order"] = model.encoder.channel_order
     cfg["encoder_dim"] = model.encoder.out_dim
+    print(f"[student] cfg {cfg}")
     model.encoder.grad_checkpoint = bool(a.grad_ckpt)
     model.to(device)
 
@@ -278,12 +362,16 @@ def main(argv=None):
     late_ids = {id(p) for m in model.encoder.late_stages() for p in m.parameters()}
     early_params = [p for m in model.encoder.early_stages() for p in m.parameters()]
     late_params = [p for p in model.encoder.parameters() if id(p) in late_ids]
-    opt = torch.optim.AdamW([
+    groups = [
         {"name": "head", "params": model.head_parameters(), "weight_decay": a.wd_head, "lr": 0.0},
         {"name": "late", "params": late_params, "weight_decay": a.wd_backbone, "lr": 0.0},
         {"name": "early", "params": early_params, "weight_decay": a.wd_backbone, "lr": 0.0},
-    ], lr=0.0)
+    ]
+    if model.shift_parameters():
+        groups.append({"name": "shift", "params": model.shift_parameters(), "weight_decay": 0.0, "lr": 0.0})
+    opt = torch.optim.AdamW(groups, lr=0.0)
     scaler = torch.amp.GradScaler("cuda", enabled=amp)
+    ema = WeightEMA(model, a.ema) if a.ema > 0 else None
 
     start_epoch, best_cos, hist, best_by_frame = 0, -1.0, [], None
     if a.resume:
@@ -293,6 +381,8 @@ def main(argv=None):
         scaler.load_state_dict(ck["scaler"])
         start_epoch, best_cos, hist = ck["epoch"] + 1, ck["best_cos"], ck.get("history", [])
         best_by_frame = ck.get("best_cos_by_frame")
+        if ema is not None and ck.get("ema"):
+            ema.load_state_dict(ck["ema"])
         print(f"[resume] from {a.resume}: next epoch {start_epoch}, best cos {best_cos:.4f}")
 
     t_start = time.time()
@@ -316,32 +406,51 @@ def main(argv=None):
             for g in opt.param_groups:
                 g["lr"] = lr[g["name"]]
             x, t = x.to(device, non_blocking=True), t.to(device, non_blocking=True)
+            if a.color_jitter > 0 and not feat_mode:
+                x = color_jitter(x, a.color_jitter)
             with torch.autocast(device.type, dtype=torch.float16, enabled=amp):
                 _, s_norm = model(x, return_norm=True, from_feats=feat_mode)
             out = kd_loss(s_norm, t, model.t_mean, model.t_std, a.lam)   # fp32
-            scaler.scale(out["loss"] / a.accum).backward()
+            loss = out["loss"]
+            if a.lam_delta > 0:
+                loss = loss + a.lam_delta * delta_loss(s_norm, t, model.t_mean, model.t_std)
+            scaler.scale(loss / a.accum).backward()
             if (it + 1) % a.accum == 0 or it + 1 == nb:
                 scaler.unscale_(opt)
                 torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], a.clip)
                 scaler.step(opt)
                 scaler.update()
                 opt.zero_grad(set_to_none=True)
+                if ema is not None:
+                    ema.update(model)
             run_loss += out["loss"].item() * x.shape[0]
             run_cos += out["cos"].item() * x.shape[0]
             n_seen += x.shape[0]
             if (it + 1) % a.log_every == 0 or it + 1 == nb:
                 print(f"  it {it + 1:5d}/{nb}  loss {run_loss / n_seen:.4f}  cos {run_cos / n_seen:.4f}  "
-                      f"lr h/l/e {lr['head']:.2e}/{lr['late']:.2e}/{lr['early']:.2e}  "
+                      f"lr h/l/e/s {lr['head']:.2e}/{lr['late']:.2e}/{lr['early']:.2e}/{lr['shift']:.1e}  "
                       f"{(time.time() - t0) / (it + 1):.2f}s/it", flush=True)
 
-        val = evaluate(model, lva, device, amp, feat_mode)
+        val = val_raw = evaluate(model, lva, device, amp, feat_mode)
+        val_ema, use_ema = None, False
+        if ema is not None:
+            ema.swap(model)
+            val_ema = evaluate(model, lva, device, amp, feat_mode)
+            ema.swap(model)
+            use_ema = val_ema["cos"] > val_raw["cos"]
+            if use_ema:
+                val = val_ema
+            print(f"  KD-val cos raw {val_raw['cos']:.4f} | EMA {val_ema['cos']:.4f} -> using {'EMA' if use_ema else 'raw'}")
         val_loss = (1 - val["cos"]) + a.lam * val["mse_norm"]
         dt = time.time() - t0
         epoch_times.append(dt)
         row = {"epoch": epoch + 1, "phase": phase, "train_loss": run_loss / max(n_seen, 1),
                "train_cos": run_cos / max(n_seen, 1), "val_loss": val_loss, "val_cos": val["cos"],
                "val_mse_norm": val["mse_norm"], "val_mse_raw": val["mse_raw"],
-               "lr_head": lr["head"], "lr_late": lr["late"], "lr_early": lr["early"], "sec": dt}
+               "val_cos_raw": val_raw["cos"], "val_cos_ema": val_ema["cos"] if val_ema else float("nan"),
+               "weights": "ema" if use_ema else "raw",
+               "lr_head": lr["head"], "lr_late": lr["late"], "lr_early": lr["early"], "lr_shift": lr["shift"],
+               "sec": dt}
         hist.append(row)
         print(f"  KD-val cos {val['cos']:.4f}  MSE norm {val['mse_norm']:.4f}  raw {val['mse_raw']:.4f}  "
               f"cos[t=0..4] {np.round(val['cos_by_frame'][:5], 3)}  cos[t=45..49] "
@@ -353,14 +462,23 @@ def main(argv=None):
         state = {"model": model.state_dict(), "optimizer": opt.state_dict(), "scaler": scaler.state_dict(),
                  "epoch": epoch, "best_cos": best_cos, "history": hist, "best_cos_by_frame": best_by_frame,
                  "student_cfg": cfg, "args": vars(a), "val": {k: v for k, v in val.items() if k != "cos_by_frame"},
-                 "val_cos_by_frame": val["cos_by_frame"]}
+                 "val_cos_by_frame": val["cos_by_frame"], "ema": ema.state_dict() if ema else None}
         torch.save(state, os.path.join(out_dir, "last.pt.tmp"))
         os.replace(os.path.join(out_dir, "last.pt.tmp"), os.path.join(out_dir, "last.pt"))
         if is_best:
-            slim = {k: state[k] for k in ("model", "epoch", "best_cos", "student_cfg", "args", "val",
-                                          "val_cos_by_frame")}
+            if use_ema:
+                ema.swap(model)
+            slim = {k: state[k] for k in ("epoch", "best_cos", "student_cfg", "args", "val", "val_cos_by_frame")}
+            slim["model"] = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            slim["weights"] = "ema" if use_ema else "raw"
+            if use_ema:
+                ema.swap(model)
             torch.save(slim, os.path.join(out_dir, "best.pt"))
-            print(f"  new best KD-val cos {best_cos:.4f} -> best.pt")
+            print(f"  new best KD-val cos {best_cos:.4f} ({slim['weights']} weights) -> best.pt")
+        gates = model.shift_parameters()
+        if gates:
+            print("  shift gates |g| mean per module: " +
+                  " ".join(f"{g.detach().abs().mean().item():.3f}" for g in gates))
 
         with open(os.path.join(out_dir, "history.csv"), "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=list(hist[0].keys()))

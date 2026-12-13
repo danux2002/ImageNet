@@ -109,6 +109,7 @@ def main():
     ap.add_argument("--ckpt", default="")
     ap.add_argument("--variant", default="S")
     ap.add_argument("--temporal", default="lstm")
+    ap.add_argument("--arch", default="v2", choices=["v1", "v2"])
     ap.add_argument("--img_size", nargs=2, type=int, default=[256, 256])
     ap.add_argument("--devices", nargs="+", default=["cuda", "cpu"])
     ap.add_argument("--threads", type=int, default=4, help="CPU threads (Kaggle has 4)")
@@ -123,7 +124,9 @@ def main():
         m, ck = load_student(a.ckpt, verbose=False)
         name = f"{ck['student_cfg']['variant']} ({ck['student_cfg']['temporal']})"
     else:
-        m = build_student({"variant": a.variant, "temporal": a.temporal}, None, verbose=False)
+        from kd.mobilevitv3.model import V1_CFG, V2_CFG
+        cfg = dict(V1_CFG if a.arch == "v1" else V2_CFG, variant=a.variant, temporal=a.temporal)
+        m = build_student(cfg, None, verbose=False)
         name = f"{a.variant} ({a.temporal}, untrained)"
     enc, head = count_params(m)
     res = {"model": name, "img_size": [H, W], "params_encoder_M": enc / 1e6, "params_head_M": head / 1e6,

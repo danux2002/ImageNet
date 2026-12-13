@@ -24,15 +24,22 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
 from kd.mobilevitv3.losses import TeacherStats, kd_loss  # noqa: E402
-from kd.mobilevitv3.model import build_student, load_student  # noqa: E402
+from kd.mobilevitv3.model import V1_CFG, V2_CFG, build_student, load_student  # noqa: E402
 
 
-def make_model(a, stats=None):
+def make_model(a, stats=None, random_gates=True):
     if a.ckpt:
         m, _ = load_student(a.ckpt)
         return m
-    cfg = dict(variant=a.variant, route="vendor", temporal=a.temporal)
-    return build_student(cfg, a.backbone_ckpt or None, stats)
+    cfg = dict(V1_CFG if a.arch == "v1" else V2_CFG, variant=a.variant, route="vendor", temporal=a.temporal)
+    m = build_student(cfg, a.backbone_ckpt or None, stats)
+    if random_gates:
+        # a fresh student has zero shift gates (= no shift); give them non-zero values so the
+        # causality / streaming tests really exercise the temporal-shift path
+        g = torch.Generator().manual_seed(1)
+        for p in m.shift_parameters():
+            p.data.copy_(torch.rand(p.shape, generator=g) * 0.8 + 0.2)
+    return m
 
 
 @torch.no_grad()
@@ -103,6 +110,7 @@ def main():
     ap.add_argument("--backbone_ckpt", default="", help="ImageNet release dir/.pt (fresh student)")
     ap.add_argument("--variant", default="S")
     ap.add_argument("--temporal", default="lstm", choices=["lstm", "tx"])
+    ap.add_argument("--arch", default="v2", choices=["v1", "v2"], help="fresh-student architecture")
     ap.add_argument("--img_size", nargs=2, type=int, default=[256, 256])
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--mp4_root", nargs="*", default=[])
@@ -159,7 +167,7 @@ def main():
             frames = None
             print("[3 overfit]   skipped (give --mp4_root and --feat_root, or --synthetic)")
         if frames is not None:
-            model = make_model(a, stats).to(dev).float()
+            model = make_model(a, stats, random_gates=False).to(dev).float()
             results["overfit"] = test_overfit(model, frames, targets, stats, steps=a.steps, device=dev)
 
     print("\nsummary:", {k: ("PASS" if v else "FAIL") for k, v in results.items()})

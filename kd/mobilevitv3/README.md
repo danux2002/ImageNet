@@ -3,10 +3,16 @@
 This folder implements [PLAN_KD_MOBILEVITV3.md](../../docs/kd/PLAN_KD_MOBILEVITV3.md) under the rules of [KD_SHARED_CONTRACT.md](../../docs/kd/KD_SHARED_CONTRACT.md). It runs on Kaggle through [notebooks/kd_mobilevitv3_kaggle.ipynb](../../notebooks/kd_mobilevitv3_kaggle.ipynb).
 
 ```
-frames uint8 (B,50,256,256,3) RGB -> [0,1] -> (flip to BGR) -> MobileViTv3-S -> GAP (B,50,960)
-  -> Linear(960,512) -> GELU -> Dropout(0.1) -> LSTM(512,512,2, unidirectional) -> Linear(512,768)
-  = s_norm ;  s = s_norm * std + mean   (teacher scale, (B,50,768))
+v2 (default, --arch v2):
+frames uint8 (B,50,256,256,3) RGB -> [0,1] -> (flip to BGR) -> MobileViTv3-S with a gated causal
+  temporal shift before every block of layer_2..layer_5 -> GAP (B,50,960) -> LayerNorm
+  -> [f_t, f_t - f_(t-1)] (B,50,1920) -> Linear(1920,512) -> GELU -> Dropout(0.2)
+  -> z + LSTM(512,512,2, unidirectional, dropout 0.2)(z) -> Linear(512,768)
+  = s_norm ;  s = s_norm * std + mean   (teacher scale, (B,50,768))      10.39 M params
+v1 (run 1, --arch v1): no shift, no LayerNorm/delta/residual, dropout 0.1   9.89 M params
 ```
+
+**Run 1 (v1):** KD-val cos 0.7031 (train 0.85), so it over-fits. Cosine by frame was about 0.90 at t=0 and about 0.68 later, so motion is missing. See [RESULTS.md](RESULTS.md) for why v2 changes what it does. Teacher pre-check: **FAIL** (cos about 0.20 vs VideoMAEv2-base), so the stored features come from a fine-tuned teacher.
 
 ## 1. Facts established while building this (read before running)
 
@@ -22,23 +28,25 @@ frames uint8 (B,50,256,256,3) RGB -> [0,1] -> (flip to BGR) -> MobileViTv3-S -> 
 | 8 | The Kaggle video trees use `train/` and `test/` (features use `training/` and `testing/`). The test negatives are in a separate dataset. | `notebooks/nexar-videomae2-feature-extraction-full-data.ipynb` | `pair_clips` accepts several roots and both naming styles. |
 | 9 | The extraction notebook in the repo processed **150-frame (30 fps) videos**, and Stage 2 uses a dataset named `nexar-videomae2-finetuned-features`. | Same notebook, `total_frames = 150`. | Run the teacher pre-check (`precheck_teacher.py`, contract §10) once. `--allow_stride` exists for 150-frame mp4s, but use it only after the pre-check confirms the alignment. |
 | 10 | Local CPU (4 threads, fp32) streaming runs at S 12 FPS, XS 17, XXS 28. | `profile_student.py` | The report needs the Kaggle GPU/CPU numbers. |
+| 11 | Kaggle run 1: T4 fp32 114 FPS (fp16 autocast 84, slower at batch 1), CPU 4 threads 12.6 FPS. | notebook §11 | |
 
 ## 2. Files
 
 | File | Content |
 |---|---|
-| `backbone.py` | `build_mobilevitv3(variant, ckpt, route="vendor"\|"cvnets"\|"timm")`: (N,3,H,W) RGB [0,1] → (N,C). Strict load, checkpoint search, optional gradient checkpointing, `classify()` for the sanity check. |
+| `backbone.py` | `build_mobilevitv3(variant, ckpt, route="vendor"\|"cvnets"\|"timm")`: (N,3,H,W) RGB [0,1] → (N,C). Strict load, checkpoint search, optional gradient checkpointing, `classify()` for the sanity check. `CausalShift` + `enable_temporal_shift()` (v2): zero-gated online TSM; `forward_stream` carries one cached slice per block. |
 | `vendor/` | Route 2 model code plus the Apple and Micron licences. |
 | `data.py` | `pair_clips` (pairing report), `make_kd_split` / `write_or_check_split` (contract §4), `NexarKDClips` (uint8 RGB frames, teacher (50,768), key; optional frame cache), `CachedFeatClips`. |
-| `model.py` | `MobileViTv3Student`: `forward(clip)`, `forward_stream(frame, state)`, LSTM (main) or a causal windowed transformer (`--temporal tx`, ablation). Phase freezing keeps BatchNorm statistics frozen. Also `build_student` / `load_student`. |
+| `model.py` | `MobileViTv3Student`: `forward(clip)`, `forward_stream(frame, state)`, LSTM (main) or a causal windowed transformer (`--temporal tx`, ablation). Phase freezing keeps BatchNorm statistics frozen. Also `build_student` / `load_student`, `V1_CFG` / `V2_CFG` (keys missing from an old checkpoint default to v1, so v1 `best.pt` files still load). |
 | `losses.py` | `TeacherStats` (`teacher_stats.npz`), `kd_loss` (cosine + λ·MSE in normalised space, fp32), `KDMetrics` (val cos, MSE norm/raw, cos by frame). |
-| `train.py` | Phases 1/2a/2b, per-segment warm-up + cosine, AMP, accumulation, clip 1.0, `best.pt` (KD-val cos) / `last.pt`, `--resume`, time limit, `--feat_cache` / `--init_head`. |
+| `train.py` | Phases 1/2a/2b, per-segment warm-up + cosine, AMP, accumulation, clip 1.0, `best.pt` (KD-val cos) / `last.pt`, `--resume`, time limit, `--feat_cache` / `--init_head`. v2: `--arch`, shift-gate lr group, weight EMA (raw vs EMA evaluated each epoch), ablation-only `--color_jitter` / `--lam_delta`. |
 | `tests_causal.py` | Causality (frame 30), stream = full clip, overfit on 8 clips. |
 | `export.py` | (50,768) float32 `.npy` for every clip in the teacher's tree, a 5-file reload check, and student-vs-teacher cosine per bucket. |
 | `profile_student.py` | Params, GFLOPs per frame (fvcore) and streaming FPS on GPU and CPU. **Named this way on purpose:** a `profile.py` here would shadow the stdlib `profile` module that `cProfile` (imported by torch) needs. |
 | `sanity_check.py` | ImageNet top-5 in both channel orders, plus dashcam frames (step 1). |
 | `cache_feats.py` | Frozen-encoder (50,C) features for kd_train + kd_val (the phase-1 speed-up). |
 | `precheck_teacher.py` | Contract §10: re-extracts 3 clips with VideoMAEv2-base. For 150-frame videos it also tests the 30→10 fps alignments. |
+| `diagnose_teacher.py` | Teacher-only reference cosines on KD-val (global mean, per-clip-mean oracle, frame-0 / previous-frame copies, causal running mean) and, optionally, the student export. Shows how much of the target is static vs dynamic. |
 | `RESULTS.md` | The report row, the setup facts, and the plots to fill in. |
 
 All scripts run from the repo root, e.g. `python kd/mobilevitv3/train.py ...` (they add the repo root to `sys.path`). The code imports `kd.mobilevitv3.*`; `kd/` has no `__init__.py` on purpose (it is a namespace package), so nothing outside this folder is touched.
@@ -57,6 +65,7 @@ All scripts run from the repo root, e.g. `python kd/mobilevitv3/train.py ...` (t
   - `export.py` (reload identical, recompute 0.0);
   - `cache_feats.py` → `--feat_cache` → `--init_head`;
   - `profile_student.py --ckpt`.
+- v2 (CPU): causality with random non-zero shift gates (frames < 30 differ by 0.0), stream-vs-full 1.1e-6, synthetic overfit 0.998; no leakage between clips of one batch (0.0); v1 checkpoint loads and streams (2e-8); train → resume → export → tests → profile on the synthetic tree; gates train only from phase 2a (layer4/5) / 2b (layer2/3).
 - **Not verified:** anything on real Nexar data or a GPU. That includes AMP/GradScaler on CUDA, GPU memory at batch 2 × 50 frames once the backbone is unfrozen, the real overfit test, and the teacher pre-check. The notebook's smoke run covers these.
 
 ## 4. On Kaggle (summary; details in the notebook)
@@ -73,4 +82,4 @@ All scripts run from the repo root, e.g. `python kd/mobilevitv3/train.py ...` (t
 5. Export, publish `nexar-student-feat-mobilevitv3-s` (`PUBLISH = True`), profile, then Stage 2 with the teacher baseline's exact flags (`RUN_STAGE2 = True`).
 6. Paste the printed row into `RESULTS.md` together with `cos_by_frame.png` and `training_curves.png`.
 
-If you hit CUDA OOM once the backbone is unfrozen: set `GRAD_CKPT = 1`, or set `BATCH, ACCUM = 1, 8`.
+If you hit CUDA OOM once the backbone is unfrozen: set `GRAD_CKPT = 1`, or set `BATCH, ACCUM = 1, 8`. (v2 keeps a few extra activations for the shift, roughly 0.3 GB at batch 2.)

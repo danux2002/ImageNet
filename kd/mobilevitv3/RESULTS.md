@@ -4,9 +4,10 @@ Fill this in from the Kaggle run (notebook section 13 prints the row). Same colu
 
 | Model | Variant | KD-val cos ↑ | KD-val MSE (norm) ↓ | MAE ↓ | RMSE ↓ | R² ↑ | MAE 0–1 s | MAE 1–2 s | MAE 2–H s | AP ↑ | mTTA ↑ | Params (M) | GFLOPs / frame | FPS GPU | FPS CPU |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| MobileViTv3 | S | | | | | | | | | | | 9.89 | 1.87 | | |
+| MobileViTv3 (v1, run 1) | S | 0.7031 | 0.7673 | | | | | | | | | 9.89 | 1.87 | 114 | 12.6 |
+| MobileViTv3 (v2) | S | | | | | | | | | | | 10.39 | 1.87 | | |
 
-GPU used for FPS: ____ . CPU: Kaggle, 4 threads, fp32. Batch 1, streaming, 20 warm-up iterations discarded.
+GPU used for FPS: Tesla T4 (fp32; fp16 autocast was slower at batch 1: 83.8). CPU: Kaggle, 4 threads, fp32. Batch 1, streaming, 20 warm-up iterations discarded.
 
 ## Setup (record for the report)
 
@@ -18,10 +19,35 @@ GPU used for FPS: ____ . CPU: Kaggle, 4 threads, fp32. Batch 1, streaming, 20 wa
 | Pooled feature size C | 960 |
 | Params | encoder 4.80 M + FC/LSTM/head 5.09 M = 9.89 M |
 | GFLOPs / frame (fvcore, MAC = 1) | 1.866 encoder + 0.005 head/LSTM = 1.87 |
-| Teacher pre-check (contract §10) | ____ (PASS/FAIL, best alignment) |
-| Frame source | ____ (native 10 fps, or 30 fps with stride 3) |
-| Training | ____ epochs, phases 3/5/22, batch 2 × accum 4, AMP, λ = 1.0, seed 42; best epoch ____ |
-| KD split | kd_train ____ / kd_val ____ clips (identical to person A's: yes/no) |
+| Teacher pre-check (contract §10) | **FAIL**: per-frame cos vs `OpenGVLab/VideoMAEv2-base` 0.196 / 0.193 / 0.223 on 3 clips (native 50-frame alignment). The stored features are not the frozen base model, most likely a fine-tuned VideoMAE-V2 (dataset `nexar-videomae2-finetuned-features`). Reported to person A. Both students and the Stage-2 baseline use the same features, so the comparison is still fair. |
+| Frame source | native 10 fps, 50 frames (`nexar-videos-trimmed-v2-5s-10fps`, 2842 mp4); all 748/750/672/672 clips paired |
+| Training (v1) | 30 epochs, phases 3/5/22, batch 2 × accum 4, AMP, λ = 1.0, seed 42; best epoch 18; about 3.5 h on a T4 |
+| KD split | kd_train 1348 (673 pos / 675 neg) / kd_val 150 (75 / 75) (identical to person A's: ____) |
+| Teacher stats | 67 400 frames, mean abs mean 0.2275, mean std 0.4247, min std 0.125 |
+
+## Run 1 (v1) → v2
+
+Run 1 (v1 architecture: GAP → FC → 2-layer LSTM → head):
+- KD-val cos **0.7031** at epoch 18. It plateaued at about 0.70 from epoch 12, while train cos rose to 0.85, so the model over-fits.
+- Cosine by frame was about 0.90 at t = 0 and about 0.67–0.69 from t ≈ 10 on.
+- Export student-vs-teacher cos: train neg 0.810 / pos 0.791; test neg 0.761 / pos 0.690.
+
+Reading: the per-frame pooled vector carries the scene, but not the motion the (fine-tuned) teacher encodes over its 16-frame window. The gap is largest for test positives (accidents = motion).
+
+v2 changes (`--arch v2`, default):
+1. A gated causal temporal shift (online TSM) before each block of layer_2..layer_5, on 1/8 of the channels and on the residual branch only. The gates start at zero, so v2 starts exactly as the ImageNet model. It stays causal and streamable.
+2. LayerNorm on the pooled features, plus delta input `[f_t, f_t − f_(t−1)]`.
+3. Residual LSTM `z + LSTM(z)`.
+4. Dropout 0.2 and LSTM inter-layer dropout 0.2.
+5. Weight EMA 0.998. Each epoch evaluates raw and EMA weights, and the better one becomes best.pt.
+
+Unchanged: loss, λ, split, stats, epochs, phases, lrs, input size.
+`diagnose_teacher.py` gives teacher-only reference cosines on KD-val (for example the per-clip-mean oracle), which show how much of the target is static scene vs dynamics.
+
+| Run | KD-val cos | MSE (norm) | best epoch | notes |
+|---|---|---|---|---|
+| v1 | 0.7031 | 0.7673 | 18 | |
+| v2 | | | | |
 
 ## Plots
 - `cos_by_frame.png`: KD-val cosine by frame index (early frames use padded teacher windows)
@@ -32,6 +58,7 @@ GPU used for FPS: ____ . CPU: Kaggle, 4 threads, fp32. Batch 1, streaming, 20 wa
 - BGR input: the checkpoint was trained on BGR (measured; the plan assumed RGB).
 - C = 960, not 640.
 - `profile.py` is named `profile_student.py` (avoids shadowing the stdlib `profile` module).
+- v2 student (see above): temporal shift in the encoder, delta/LayerNorm input, residual LSTM, EMA. These are architecture/training changes inside the student; the loss and data rules of the contract are unchanged.
 
 ## Ablations (step 7)
 | Ablation | KD-val cos | Notes |
@@ -41,3 +68,7 @@ GPU used for FPS: ____ . CPU: Kaggle, 4 threads, fp32. Batch 1, streaming, 20 wa
 | λ ∈ {0.5, 1, 2} | | `--lam` |
 | Frozen backbone (phase 1 only) vs full fine-tune | | `run_S_frozen/best.pt` from notebook §6b |
 | 256×448 vs 256² | | `--img_size 256 448` |
+| v1 vs v2 student | 0.7031 / | `--arch v1` / `--arch v2` |
+| v2 without temporal shift | | `--shift 0` |
+| clip-consistent colour jitter (contract: ablation only) | | `--color_jitter 0.1` |
+| + delta loss (contract: ablation only) | | `--lam_delta 1.0` |
