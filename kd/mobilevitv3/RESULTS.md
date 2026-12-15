@@ -41,7 +41,7 @@ Reading: the per-frame pooled vector carries the scene, but not the motion the (
 - Export student-vs-teacher cos: train neg 0.841 / pos 0.825; test neg 0.765 / pos 0.700. All 2,842 clips were exported; causality and stream/full equivalence checks passed.
 - Profile: Tesla T4 fp32 **93.4 FPS** (reported as 93 in the table; fp16 autocast 72.0 FPS); CPU, 4 threads, fp32 **12.4 FPS**. Model size 10.39 M parameters and 1.871 GFLOPs/frame.
 - Validation cosine peaks around epoch 13 and then declines while training cosine continues upward, indicating overfitting after the selected checkpoint. The teacher diagnostic's previous-frame-copy reference is 0.9079 cosine, showing strong temporal redundancy in these targets; it is a teacher-only diagnostic, not student performance.
-- Stage 2 was not run, so accident/TTC metrics are intentionally blank. `RUN_PRECHECK = False` in this run; the earlier teacher pre-check failed (see setup table), so these results measure imitation of the attached feature dataset and do not validate its alignment with the intended frozen VideoMAEv2-Base teacher.
+- The Stage-2 TTA regression was not run, so the MAE / RMSE / R² columns are intentionally blank. The VAGNet classification run (AP / mTTA) was done afterwards: see the section below. `RUN_PRECHECK = False` in this run; the earlier teacher pre-check failed (see setup table), so these results measure imitation of the attached feature dataset and do not validate its alignment with the intended frozen VideoMAEv2-Base teacher.
 
 v2 changes (`--arch v2`, default):
 1. A gated causal temporal shift (online TSM) before each block of layer_2..layer_5, on 1/8 of the channels and on the residual branch only. The gates start at zero, so v2 starts exactly as the ImageNet model. It stays causal and streamable.
@@ -56,7 +56,27 @@ Unchanged: loss, λ, split, stats, epochs, phases, lrs, input size.
 | Run | KD-val cos | MSE (norm) | best epoch | notes |
 |---|---|---|---|---|
 | v1 | 0.7031 | 0.7673 | 18 | [run notebook](../../notebooks/kd_mobilevitv3_runs/run1_v1.ipynb) |
-| v2 | 0.7155 | 0.7376 | 13 (EMA) | [run notebook](../../notebooks/kd_mobilevitv3_runs/run2_v2.ipynb); Stage 2 not run |
+| v2 | 0.7155 | 0.7376 | 13 (EMA) | [run notebook](../../notebooks/kd_mobilevitv3_runs/run2_v2.ipynb); TTA regression not run |
+
+## Stage 1 on the test clips and VAGNet classification (added after run 2)
+
+Full write-up for the supervisor: [MobileViTv3_Knowledge_Distillation_Experiment_Summary.docx](../../docs/kd/reports/MobileViTv3_Knowledge_Distillation_Experiment_Summary.docx) (PDF next to it).
+
+Stage 1, v2 student against the stored teacher features on the 1,344 test clips ([notebook](../../notebooks/kd_mobilevitv3_runs/run2_v2_stage1_test_eval.ipynb); MoViNet measured on the same clips):
+
+| Student | cos | MSE (norm) | cos, accident clips | cos, normal clips |
+|---|---|---|---|---|
+| MobileViTv3-S (v2) | 0.7322 | 0.6879 | 0.6998 | 0.7645 |
+| MoViNet-A0 | 0.7643 | 0.6331 | 0.7346 | 0.7941 |
+
+VAGNet classification (original `train_nexar.py`, student features, 20 epochs, same command for both students; the trainer keeps the best epoch by **test** AP). Notebooks in [notebooks/kd_stage2_classification_runs/](../../notebooks/kd_stage2_classification_runs/):
+
+| Student | best AP | mTTA at best (s) | average AP over 20 epochs |
+|---|---|---|---|
+| MobileViTv3-S (v2) | 79.43 (epoch 9) | 4.33 | 77.52 |
+| MoViNet-A0 | 79.11 (epoch 4) | 4.49 | 77.14 |
+
+For reference the paper reports 81.25 / 4.69 s for the VideoMAE-V2 teacher. AP moves by about ±1.1 from epoch to epoch in both runs, so the 0.32 difference between the students is not meaningful. This is the classification run, not the TTA regression, so the AP / mTTA columns of the main table at the top stay blank.
 
 ## Plots
 - `cos_by_frame.png`: KD-val cosine by frame index (early frames use padded teacher windows)
