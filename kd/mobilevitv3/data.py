@@ -1,13 +1,19 @@
-"""Data side of the MobileViTv3 KD student (contract §3-§4).
+"""Data side of the MobileViTv3 KD student (contract §3-§4; DoTA: docs/kd/dota/KD_SHARED_CONTRACT_DOTA.md).
 
-* pair_clips():   match every mp4 to its teacher .npy by <split>/<cls>/<id>, with a report.
-* make_kd_split(): the 90/10 stratified KD split of the `training` clips (seed 42).
+* pair_clips():   match every video to its teacher .npy by <split>/<cls>/<id>, with a report.
+* make_kd_split(): the 90/10 stratified KD split of the `training` clips (seed 42) - Nexar.
+* make_kd_split_grouped(): the DoTA split (grouped by source YouTube video, DoTA contract §5).
 * NexarKDClips:    Dataset -> (uint8 (T,H,W,3) RGB frames, float32 (T,768) teacher, relpath).
 * CachedFeatClips: Dataset over pre-computed frozen-encoder features (phase-1 speed-up).
 
 Clip keys are relative paths WITHOUT extension in the teacher's naming, e.g.
-"training/positive/00001". The mp4 side may use "train"/"test" folder names (that is how the
+"training/positive/00001". The video side may use "train"/"test" folder names (that is how the
 Kaggle video datasets are laid out); they are mapped to "training"/"testing".
+
+Videos may be .mp4 (Nexar) or .avi (DoTA). Teacher features may be laid out as a tree
+<feat_root>/<split>/<cls>/<id>.npy (Nexar) or flat <feat_root>/<cls>/<id>.npy (the DoTA set
+vipooshanvip/dota-videomae2-feat-no-ego); teacher_npy() resolves both, the split then comes from
+the video's folder.
 """
 import json
 import os
@@ -27,6 +33,7 @@ SPLIT_ALIASES = {"train": "training", "training": "training", "test": "testing",
 CLASSES = ("positive", "negative")
 N_FRAMES = 50
 FEAT_DIM = 768
+VIDEO_EXTS = (".mp4", ".avi")
 
 
 @dataclass
@@ -57,11 +64,14 @@ def video_frame_count(path: str) -> int:
 
 
 def scan_videos(mp4_roots: Sequence[str]) -> Tuple[Dict[str, str], List[str]]:
-    """{key: mp4 path} over all roots, plus mp4s that are not under <split>/<cls>/."""
+    """{key: video path} over all roots (.mp4 and .avi), plus videos not under <split>/<cls>/."""
+    if isinstance(mp4_roots, (str, os.PathLike)):
+        mp4_roots = [mp4_roots]
     videos: Dict[str, str] = {}
     unparsed = []
     for root in mp4_roots:
-        for p in sorted(Path(root).rglob("*.mp4")):
+        files = [p for p in Path(root).rglob("*") if p.suffix.lower() in VIDEO_EXTS and p.is_file()]
+        for p in sorted(files):
             sc = _split_cls_from_path(p.relative_to(root)) or _split_cls_from_path(p)
             if sc is None:
                 unparsed.append(str(p))
@@ -71,6 +81,25 @@ def scan_videos(mp4_roots: Sequence[str]) -> Tuple[Dict[str, str], List[str]]:
                 raise ValueError(f"duplicate clip {key}: {videos[key]} and {p}")
             videos[key] = str(p)
     return videos, unparsed
+
+
+def feat_layout(feat_root: str) -> str:
+    """'tree' = <root>/<training|testing>/<cls>/<id>.npy (Nexar, student exports);
+    'flat' = <root>/<cls>/<id>.npy (DoTA teacher set dota-videomae2-feat-no-ego)."""
+    r = Path(feat_root)
+    if any((r / s / c).is_dir() for s in ("training", "testing") for c in CLASSES):
+        return "tree"
+    if any((r / c).is_dir() for c in CLASSES):
+        return "flat"
+    raise FileNotFoundError(f"{feat_root}: no <split>/<cls>/ or <cls>/ folders with .npy files")
+
+
+def teacher_npy(feat_root: str, key: str) -> str:
+    """Path of the .npy for clip key '<split>/<cls>/<id>' in either layout (may not exist)."""
+    tree = os.path.join(feat_root, key + ".npy")
+    if os.path.exists(tree):
+        return tree
+    return os.path.join(feat_root, key.split("/", 1)[1] + ".npy")
 
 
 def stride_for(n_video_frames: int, n_frames: int = N_FRAMES, allow_stride: bool = False) -> int:
@@ -96,17 +125,27 @@ def pair_clips(mp4_roots: Sequence[str], feat_root: str, n_frames: int = N_FRAME
         mp4_roots = [mp4_roots]
     videos, unparsed = scan_videos(mp4_roots)
 
-    feats: Dict[str, str] = {}
-    for split in ("training", "testing"):
-        for cls in CLASSES:
-            d = Path(feat_root) / split / cls
-            if d.is_dir():
-                for p in sorted(d.glob("*.npy")):
-                    feats[f"{split}/{cls}/{p.stem}"] = str(p)
+    layout = feat_layout(feat_root)
+    if layout == "tree":
+        feats: Dict[str, str] = {}
+        for split in ("training", "testing"):
+            for cls in CLASSES:
+                d = Path(feat_root) / split / cls
+                if d.is_dir():
+                    for p in sorted(d.glob("*.npy")):
+                        feats[f"{split}/{cls}/{p.stem}"] = str(p)
+        flat_unused = []
+    else:
+        # flat <feat_root>/<cls>/<id>.npy: the split comes from the video's folder
+        flat = {f"{cls}/{p.stem}": str(p) for cls in CLASSES
+                for p in sorted((Path(feat_root) / cls).glob("*.npy"))}
+        feats = {k: flat[k.split("/", 1)[1]] for k in videos if k.split("/", 1)[1] in flat}
+        used = {k.split("/", 1)[1] for k in feats}
+        flat_unused = sorted(k for k in flat if k not in used)
 
     matched = sorted(set(videos) & set(feats))
     only_mp4 = sorted(set(videos) - set(feats))
-    only_npy = sorted(set(feats) - set(videos))
+    only_npy = sorted(set(feats) - set(videos)) + [f"(flat) {k}" for k in flat_unused]
 
     clips, bad = [], []
     stride_counts: Dict[int, int] = {}
@@ -128,8 +167,9 @@ def pair_clips(mp4_roots: Sequence[str], feat_root: str, n_frames: int = N_FRAME
         stride_counts[stride] = stride_counts.get(stride, 0) + 1
         clips.append(Clip(key, split, cls, videos[key], feats[key], n_vid, stride))
 
-    lines = ["pairing report", f"mp4 roots : {list(map(str, mp4_roots))}", f"feat root : {feat_root}", ""]
-    lines.append(f"{'bucket':22s} {'mp4':>6s} {'npy':>6s} {'paired':>7s}")
+    lines = ["pairing report", f"mp4 roots : {list(map(str, mp4_roots))}",
+             f"feat root : {feat_root}  (layout: {layout})", ""]
+    lines.append(f"{'bucket':22s} {'video':>6s} {'npy':>6s} {'paired':>7s}")
     for split in ("training", "testing"):
         for cls in CLASSES:
             b = f"{split}/{cls}/"
@@ -138,8 +178,8 @@ def pair_clips(mp4_roots: Sequence[str], feat_root: str, n_frames: int = N_FRAME
                          f"{sum(c.key.startswith(b) for c in clips):7d}")
     lines.append(f"{'total':22s} {len(videos):6d} {len(feats):6d} {len(clips):7d}")
     lines.append(f"frame stride used: {stride_counts}  (1 = native 10 fps)")
-    for title, items in (("mp4 without npy", only_mp4), ("npy without mp4", only_npy),
-                         ("rejected (frames/shape)", bad), ("mp4 not under <split>/<cls>/", unparsed)):
+    for title, items in (("video without npy", only_mp4), ("npy without video", only_npy),
+                         ("rejected (frames/shape)", bad), ("video not under <split>/<cls>/", unparsed)):
         lines.append(f"{title}: {len(items)}")
         lines += [f"    {x}" for x in items[:50]]
         if len(items) > 50:
@@ -188,6 +228,68 @@ def make_kd_split(keys: Iterable[str], seed: int = 42, val_frac: float = 0.1) ->
         val += lst[:n_val]
         train += lst[n_val:]
     return sorted(train), sorted(val)
+
+
+def make_kd_split_grouped(keys, seed=42, val_frac=0.1):
+    """keys like 'training/positive/0RJPQ_97dcs_001878'. Returns (train, val), both sorted."""
+    keys = sorted(k for k in keys if k.startswith("training/"))
+    group = lambda k: k.split("/")[2][:11]
+    groups = sorted({group(k) for k in keys})
+    rng = random.Random(seed)
+    rng.shuffle(groups)
+    n_target = int(round(val_frac * len(keys)))
+    val_groups, n_val = set(), 0
+    for g in groups:
+        if n_val >= n_target:
+            break
+        val_groups.add(g)
+        n_val += sum(group(k) == g for k in keys)
+    val = sorted(k for k in keys if group(k) in val_groups)
+    train = sorted(k for k in keys if group(k) not in val_groups)
+    return train, val
+# ^ verbatim from docs/kd/dota/KD_SHARED_CONTRACT_DOTA.md §5 (person A pastes the same function)
+
+
+def check_dota_groups(keys: Iterable[str]) -> None:
+    """DoTA contract §5: the first 11 characters of every stem are the YouTube id, followed by '_'."""
+    bad = [k for k in keys if len(k.split("/")[-1]) < 12 or k.split("/")[-1][11] != "_"]
+    if bad:
+        raise ValueError(f"{len(bad)} clip ids do not look like '<11-char YouTube id>_<n>', e.g. {bad[:5]}. "
+                         "Agree on a grouping rule with person A and update the contract before splitting.")
+
+
+def split_report(train: Sequence[str], val: Sequence[str]) -> str:
+    def cnt(ks):
+        p = sum(k.split("/")[1] == "positive" for k in ks)
+        return p, len(ks) - p
+    (tp, tn), (vp, vn) = cnt(train), cnt(val)
+    g = lambda ks: len({k.split("/")[2][:11] for k in ks})   # noqa: E731
+    share = lambda p, n: 100.0 * p / max(p + n, 1)            # noqa: E731
+    msg = (f"kd_train {len(train)} ({tp} pos / {tn} neg, {g(train)} source videos)  "
+           f"kd_val {len(val)} ({vp} pos / {vn} neg, {g(val)} source videos)  "
+           f"positive share train {share(tp, tn):.1f} % vs val {share(vp, vn):.1f} %")
+    if abs(share(tp, tn) - share(vp, vn)) > 5.0:
+        msg += "  <-- more than 5 points apart: tell person A before training (contract §5)"
+    return msg
+
+
+def stem_of_split_line(line: str) -> str:
+    """Same rule as dataset_dota.py:140 ('x/y/<stem>.npz' -> '<stem>')."""
+    return line.replace("\\", "/").strip().split("/")[-1].split(".")[0]
+
+
+def read_pool_list(path: str) -> set:
+    """Stems listed in a DoTA split file (e.g. splits_dota/train_split.txt)."""
+    return {stem_of_split_line(l) for l in Path(path).read_text().splitlines() if l.strip()}
+
+
+def read_toa(toa_dir: str, stem: str) -> Optional[int]:
+    """Accident frame of a positive clip, read as dataset_dota.py:102-112 does; None if missing."""
+    p = os.path.join(toa_dir, stem + ".txt")
+    if not os.path.exists(p):
+        return None
+    with open(p) as f:
+        return int(f.read())
 
 
 def read_split(path: str) -> List[str]:

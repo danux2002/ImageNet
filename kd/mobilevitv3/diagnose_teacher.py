@@ -29,7 +29,7 @@ import os  # noqa: E402
 
 import numpy as np  # noqa: E402
 
-from kd.mobilevitv3.data import read_split  # noqa: E402
+from kd.mobilevitv3.data import read_split, teacher_npy  # noqa: E402
 
 
 def cos_rows(a, b):
@@ -46,7 +46,7 @@ def main():
 
     tr = read_split(os.path.join(a.split_dir, "kd_train.txt"))
     va = read_split(os.path.join(a.split_dir, "kd_val.txt"))
-    load = lambda root, k: np.load(os.path.join(root, k + ".npy")).astype(np.float64)   # noqa: E731
+    load = lambda root, k: np.load(teacher_npy(root, k)).astype(np.float64)   # noqa: E731  (tree or flat)
 
     s = None
     n = 0

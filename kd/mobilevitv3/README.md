@@ -14,6 +14,14 @@ v1 (run 1, --arch v1): no shift, no LayerNorm/delta/residual, dropout 0.1   9.89
 
 **Run 1 (v1):** KD-val cos 0.7031 (train 0.85), so it over-fits. Cosine by frame was about 0.90 at t=0 and about 0.68 later, so motion is missing. See [RESULTS.md](RESULTS.md) for why v2 changes what it does. Teacher pre-check: **FAIL** (cos about 0.20 vs VideoMAEv2-base), so the stored features come from a fine-tuned teacher.
 
+**DoTA:** the same code runs on DoTA. See [PLAN_KD_DOTA_MOBILEVITV3.md](../../docs/kd/dota/PLAN_KD_DOTA_MOBILEVITV3.md), [notebooks/kd_dota_mobilevitv3_kaggle.ipynb](../../notebooks/kd_dota_mobilevitv3_kaggle.ipynb) (KD training and testing) and [notebooks/kd_dota_stage2_vagnet_kaggle.ipynb](../../notebooks/kd_dota_stage2_vagnet_kaggle.ipynb) (VAGNet Stage 2, shared with MoViNet). The DoTA additions sit behind flags whose defaults are the Nexar behaviour:
+- `.avi` videos;
+- a flat teacher `<cls>/<id>.npy`;
+- `--split_mode grouped`, `--pool_list` and `--toa_dir` in `train.py`;
+- `eval_stage1.py`.
+
+Results go in [RESULTS_DOTA.md](RESULTS_DOTA.md).
+
 ## 1. Facts established while building this (read before running)
 
 | # | Finding | Evidence | Consequence |

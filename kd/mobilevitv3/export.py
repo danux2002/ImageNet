@@ -23,7 +23,8 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 from torch.utils.data import DataLoader  # noqa: E402
 
-from kd.mobilevitv3.data import Clip, NexarKDClips, scan_videos, stride_for, video_frame_count  # noqa: E402
+from kd.mobilevitv3.data import (Clip, NexarKDClips, scan_videos, stride_for, teacher_npy,  # noqa: E402
+                                 video_frame_count)
 from kd.mobilevitv3.model import load_student  # noqa: E402
 
 
@@ -56,7 +57,7 @@ def main():
         if split not in a.splits:
             continue
         n = video_frame_count(mp4)
-        npy = os.path.join(a.feat_root, key + ".npy") if a.feat_root else ""
+        npy = teacher_npy(a.feat_root, key) if a.feat_root else ""   # tree or flat teacher layout
         clips.append(Clip(key, split, cls, mp4, npy if npy and os.path.exists(npy) else None, n,
                           stride_for(n, allow_stride=a.allow_stride)))
     todo = [c for c in clips if not (a.skip_existing and os.path.exists(os.path.join(a.out, c.key + ".npy")))]
@@ -66,7 +67,9 @@ def main():
 
     dl = DataLoader(NexarKDClips(todo, img_size, cache_dir=a.cache_dir or None, with_teacher=False),
                     batch_size=1, num_workers=a.num_workers, pin_memory=dev.type == "cuda")
-    cos_by_bucket = {}
+    cos_by_bucket, mse_by_bucket = {}, {}
+    t_mean = model.t_mean.detach().float().cpu().numpy().reshape(-1)
+    t_std = model.t_std.detach().float().cpu().numpy().reshape(-1)
     by_key = {c.key: c for c in todo}
     with torch.no_grad():
         for i, (x, _, keys) in enumerate(dl):
@@ -84,6 +87,7 @@ def main():
                 cos = (s * t).sum(1) / (np.linalg.norm(s, axis=1) * np.linalg.norm(t, axis=1) + 1e-8)
                 b = f"{c.split}/{c.cls}"
                 cos_by_bucket.setdefault(b, []).append(float(cos.mean()))
+                mse_by_bucket.setdefault(b, []).append(float((((s - t) / t_std) ** 2).mean()))
             if (i + 1) % 200 == 0:
                 print(f"  {i + 1}/{len(todo)}")
 
@@ -98,10 +102,11 @@ def main():
         ok &= same and rep < 1e-4
         print(f"verify {key}: reload identical={same}  recompute max|diff|={rep:.2e}")
     report = {"ckpt": a.ckpt, "n_exported": len(todo), "n_total": len(clips), "verify_ok": bool(ok),
-              "student_vs_teacher_cos": {b: {"n": len(v), "mean": float(np.mean(v))}
+              "student_vs_teacher_cos": {b: {"n": len(v), "mean": float(np.mean(v)),
+                                             "mse_norm": float(np.mean(mse_by_bucket[b]))}
                                          for b, v in sorted(cos_by_bucket.items())}}
     for b, v in report["student_vs_teacher_cos"].items():
-        print(f"student-vs-teacher cos {b:20s} n={v['n']:5d}  mean {v['mean']:.4f}")
+        print(f"student-vs-teacher cos {b:20s} n={v['n']:5d}  mean {v['mean']:.4f}  MSE(norm) {v['mse_norm']:.4f}")
     Path(a.out, "export_report.json").write_text(json.dumps(report, indent=1))
     counts = {f"{s}/{c}": len(list(Path(a.out, s, c).glob('*.npy'))) for s in a.splits
               for c in ("positive", "negative") if Path(a.out, s, c).is_dir()}

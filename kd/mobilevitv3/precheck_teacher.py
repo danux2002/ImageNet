@@ -26,7 +26,7 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 from PIL import Image  # noqa: E402
 
-from kd.mobilevitv3.data import scan_videos  # noqa: E402
+from kd.mobilevitv3.data import scan_videos, teacher_npy  # noqa: E402
 
 N_BUF = 16
 
@@ -84,11 +84,11 @@ def main():
 
     videos, _ = scan_videos(a.mp4_root)
     keys = [k for k in sorted(videos) if k.startswith("training/")
-            and Path(a.feat_root, k + ".npy").exists()]
+            and Path(teacher_npy(a.feat_root, k)).exists()]
     pick = [keys[i] for i in np.linspace(0, len(keys) - 1, a.n).astype(int)]
     results = []
     for key in pick:
-        stored = np.load(Path(a.feat_root, key + ".npy")).astype(np.float32)
+        stored = np.load(teacher_npy(a.feat_root, key)).astype(np.float32)
         frames = read_all_frames(videos[key])
         n = len(frames)
         cands = {}

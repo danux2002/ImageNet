@@ -24,6 +24,11 @@ Typical Kaggle use (see notebooks/kd_mobilevitv3_kaggle.ipynb):
 Resume after a session ends:  ... --resume /kaggle/working/kd_mobilevitv3/run_S/last.pt
 Fast phase-1 tuning on cached frozen features (cache_feats.py first):
   ... --feat_cache <dir> --epochs 40 --phase1_epochs 40 --batch 16 --accum 1
+
+DoTA (docs/kd/dota/KD_SHARED_CONTRACT_DOTA.md; notebooks/kd_dota_mobilevitv3_kaggle.ipynb):
+  ... --mp4_root <dota_videos> --feat_root <dota-videomae2-feat-no-ego (flat)> --split_dir kd_splits_dota \
+      --split_mode grouped --pool_list <meta>/splits_dota/train_split.txt --toa_dir <meta>/toas
+Without these flags the behaviour is the Nexar one.
 """
 import sys
 from pathlib import Path
@@ -42,8 +47,9 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 from torch.utils.data import DataLoader  # noqa: E402
 
-from kd.mobilevitv3.data import (CachedFeatClips, NexarKDClips, load_clip_index, make_kd_split,  # noqa: E402
-                                 pair_clips, save_clip_index, select, write_or_check_split)
+from kd.mobilevitv3.data import (CachedFeatClips, NexarKDClips, check_dota_groups, load_clip_index,  # noqa: E402
+                                 make_kd_split, make_kd_split_grouped, pair_clips, read_pool_list, read_toa,
+                                 save_clip_index, select, split_report, write_or_check_split)
 from kd.mobilevitv3.losses import KDMetrics, TeacherStats, kd_loss  # noqa: E402
 from kd.mobilevitv3.model import STUDENT_KEYS, build_student  # noqa: E402
 
@@ -56,6 +62,11 @@ def get_args(argv=None):
     d.add_argument("--mp4_root", nargs="+", required=True, help="one or more roots holding <split>/<cls>/<id>.mp4")
     d.add_argument("--feat_root", required=True, help="teacher features <feat_root>/<split>/<cls>/<id>.npy")
     d.add_argument("--split_dir", default=str(REPO / "kd_splits"))
+    d.add_argument("--split_mode", default="class", choices=["class", "grouped"],
+                   help="class = Nexar split; grouped = DoTA split grouped by source video (DoTA contract §5)")
+    d.add_argument("--pool_list", default="",
+                   help="DoTA: keep only training clips whose stem is in this file (splits_dota/train_split.txt)")
+    d.add_argument("--toa_dir", default="", help="DoTA: toas/ folder -> KD-val cosine before/after the accident")
     d.add_argument("--clip_index", default="", help="reuse a pairing json (written to out_dir on first run)")
     d.add_argument("--stats", default="", help="teacher_stats.npz (default: <out_dir>/teacher_stats.npz, computed if missing)")
     d.add_argument("--img_size", nargs=2, type=int, default=[256, 256], metavar=("H", "W"))
@@ -230,6 +241,42 @@ def log_versions(out_dir):
     Path(out_dir, "versions.json").write_text(json.dumps(v, indent=1))
 
 
+def kd_pool(clips, pool_list=""):
+    """Training clip keys that may enter the KD split. With pool_list (DoTA contract §4) only clips whose
+    stem is listed there are kept, and both directions of disagreement are printed."""
+    pool = [c.key for c in clips if c.split == "training"]
+    if not pool_list:
+        return pool
+    stems = read_pool_list(pool_list)
+    kept = [k for k in pool if k.split("/")[2] in stems]
+    dropped = [k for k in pool if k.split("/")[2] not in stems]
+    in_test = [c.key for c in clips if c.split == "testing" and c.key.split("/")[2] in stems]
+    have = {k.split("/")[2] for k in pool}
+    no_clip = sorted(s for s in stems if s not in have)
+    print(f"[data] KD pool from {pool_list}: {len(stems)} listed, {len(kept)} paired training clips kept, "
+          f"{len(dropped)} training clips not listed (dropped), {len(no_clip)} listed without a paired training clip, "
+          f"{len(in_test)} listed but in the testing video folder")
+    for name, lst in (("dropped", dropped), ("listed, no clip", no_clip), ("listed, testing folder", in_test)):
+        if lst:
+            print(f"    {name}: {lst[:5]}{' ...' if len(lst) > 5 else ''}")
+    return kept
+
+
+def toa_table(clips, toa_dir):
+    """{key: accident frame} for the positive clips (DoTA toas/<id>.txt)."""
+    if not toa_dir:
+        return {}
+    out = {}
+    for c in clips:
+        if c.cls == "positive":
+            t = read_toa(toa_dir, c.key.split("/")[2])
+            if t is not None:
+                out[c.key] = t
+    n_pos = sum(c.cls == "positive" for c in clips)
+    print(f"[data] toa found for {len(out)}/{n_pos} positive clips in {toa_dir}")
+    return out
+
+
 def prepare_data(a, out_dir):
     """pairing -> split -> teacher stats. Returns (train_clips, val_clips, stats)."""
     idx = a.clip_index or os.path.join(out_dir, "clip_index.json")
@@ -240,8 +287,14 @@ def prepare_data(a, out_dir):
         clips = pair_clips(a.mp4_root, a.feat_root, allow_stride=a.allow_stride,
                            report_path=os.path.join(out_dir, "pairing_report.txt"))
         save_clip_index(clips, idx)
-    train_keys, val_keys = make_kd_split([c.key for c in clips if c.split == "training"])
+    pool = kd_pool(clips, a.pool_list)
+    if a.split_mode == "grouped":
+        check_dota_groups(pool)
+        train_keys, val_keys = make_kd_split_grouped(pool)
+    else:
+        train_keys, val_keys = make_kd_split(pool)
     train_keys, val_keys = write_or_check_split(train_keys, val_keys, a.split_dir)
+    print("[data]", split_report(train_keys, val_keys))
     tr, va = select(clips, train_keys), select(clips, val_keys)
     if a.max_train_clips:
         tr = tr[:a.max_train_clips]
@@ -276,15 +329,32 @@ def make_loaders(a, tr, va, device):
 
 
 @torch.no_grad()
-def evaluate(model, loader, device, amp, feat_mode):
+def evaluate(model, loader, device, amp, feat_mode, toa=None):
+    """KD-val metrics. With toa ({key: accident frame}, DoTA) also the mean cosine of the positive clips
+    on frames t < toa and t >= toa (diagnostic only, not used for checkpoint selection)."""
     model.eval()
     met = KDMetrics()
-    for x, t, _ in loader:
+    pre, post = [], []
+    for x, t, keys in loader:
         x, t = x.to(device, non_blocking=True), t.to(device, non_blocking=True)
         with torch.autocast(device.type, dtype=torch.float16, enabled=amp):
             _, s_norm = model(x, return_norm=True, from_feats=feat_mode)
         met.update(s_norm, t, model.t_mean, model.t_std)
-    return met.result()
+        if toa:
+            s = s_norm.float() * model.t_std + model.t_mean
+            cos = torch.nn.functional.cosine_similarity(s, t.float(), dim=-1).cpu()   # (B, T)
+            for b, k in enumerate(keys):
+                if k in toa:
+                    a_ = max(0, min(int(toa[k]), cos.shape[1]))
+                    if a_ > 0:
+                        pre.append(cos[b, :a_].mean().item())
+                    if a_ < cos.shape[1]:
+                        post.append(cos[b, a_:].mean().item())
+    r = met.result()
+    if toa:
+        r["cos_pre_toa"] = float(np.mean(pre)) if pre else float("nan")
+        r["cos_post_toa"] = float(np.mean(post)) if post else float("nan")
+    return r
 
 
 def plot(out_dir, hist, best_by_frame):
@@ -337,6 +407,7 @@ def main(argv=None):
 
     tr, va, stats = prepare_data(a, out_dir)
     ltr, lva = make_loaders(a, tr, va, device)
+    toa = toa_table(va, a.toa_dir)
 
     cfg = {k: getattr(a, k) for k in STUDENT_KEYS}
     ckpt_for_backbone = None if (a.resume or a.route == "timm") else (a.backbone_ckpt or None)
@@ -431,11 +502,11 @@ def main(argv=None):
                       f"lr h/l/e/s {lr['head']:.2e}/{lr['late']:.2e}/{lr['early']:.2e}/{lr['shift']:.1e}  "
                       f"{(time.time() - t0) / (it + 1):.2f}s/it", flush=True)
 
-        val = val_raw = evaluate(model, lva, device, amp, feat_mode)
+        val = val_raw = evaluate(model, lva, device, amp, feat_mode, toa)
         val_ema, use_ema = None, False
         if ema is not None:
             ema.swap(model)
-            val_ema = evaluate(model, lva, device, amp, feat_mode)
+            val_ema = evaluate(model, lva, device, amp, feat_mode, toa)
             ema.swap(model)
             use_ema = val_ema["cos"] > val_raw["cos"]
             if use_ema:
@@ -451,10 +522,15 @@ def main(argv=None):
                "weights": "ema" if use_ema else "raw",
                "lr_head": lr["head"], "lr_late": lr["late"], "lr_early": lr["early"], "lr_shift": lr["shift"],
                "sec": dt}
+        if toa:
+            row["val_cos_pre_toa"], row["val_cos_post_toa"] = val["cos_pre_toa"], val["cos_post_toa"]
         hist.append(row)
         print(f"  KD-val cos {val['cos']:.4f}  MSE norm {val['mse_norm']:.4f}  raw {val['mse_raw']:.4f}  "
               f"cos[t=0..4] {np.round(val['cos_by_frame'][:5], 3)}  cos[t=45..49] "
               f"{np.round(val['cos_by_frame'][-5:], 3)}  ({dt / 60:.1f} min)")
+        if toa:
+            print(f"  positive KD-val clips: cos before accident {val['cos_pre_toa']:.4f} | "
+                  f"from accident on {val['cos_post_toa']:.4f}")
 
         is_best = val["cos"] > best_cos
         if is_best:
