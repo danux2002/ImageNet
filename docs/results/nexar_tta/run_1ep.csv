@@ -1,0 +1,2 @@
+epoch,test_ap,test_mTTA,mae,rmse,r2,mae_0-1s,mae_1-2s,mae_2-Hs,neg_mean_pred,neg_frac_below_1s,train_loss
+0,79.99000000000001,1.2193,0.876,1.219,0.287,1.362,1.068,0.65,4.166,0.019,0.944967

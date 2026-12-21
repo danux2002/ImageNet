@@ -20,6 +20,9 @@ toa_source values
     trim_convention  assumed: clips were trimmed to end at impact, so
                      toa_frame = n_frames - 1. NOT verified against Nexar's
                      official time_of_event.
+    hidden_toa_test  testing accident clips, with --hidden_toa_dir: Nexar cut the
+                     video 0.5 / 1.0 / 1.5 s before the crash, so impact is that
+                     many seconds AFTER the last frame (frame 54 / 59 / 64).
     npz_labels       read from a per-frame accident flag inside the object-feature
                      .npz (only if those files are available).
     csv              read from Nexar's train.csv time_of_event (not yet available).
@@ -33,6 +36,12 @@ Usage
     python tools/make_nexar_tta_manifest.py \
         --feat_root data/nexar/videomae2_feat \
         --out labels_nexar/nexar_tta_manifest.csv
+
+    # with the real crash times of the testing clips (folder in the Kaggle
+    # dataset nexar-dataset-10fps-no-ego)
+    python tools/make_nexar_tta_manifest.py \
+        --feat_root <features> --hidden_toa_dir <dataset>/hidden_toa_test \
+        --out /kaggle/working/nexar_tta_manifest.csv
 """
 
 import argparse
@@ -112,6 +121,36 @@ def assign_toa(rec, source="trim_convention"):
     return rec
 
 
+def read_hidden_toa(toa_dir):
+    """Read <clip_id>.txt files into {clip_id: seconds from clip end to impact}."""
+    offsets = {}
+    for fname in sorted(os.listdir(toa_dir)):
+        if fname.endswith(".txt"):
+            with open(os.path.join(toa_dir, fname)) as f:
+                offsets[os.path.splitext(fname)[0]] = float(f.read().strip())
+    return offsets
+
+
+def apply_hidden_toa(records, offsets):
+    """Move impact to the real crash time for testing accident clips.
+
+    Training clips and non-accident clips are left alone. A testing accident
+    clip without an offset is an error: skipping it would silently mix
+    corrected and uncorrected labels in one test set.
+
+    Returns the number of clips updated.
+    """
+    targets = [r for r in records if r["split"] == "testing" and r["label"] == 1]
+    missing = [r["clip_id"] for r in targets if r["clip_id"] not in offsets]
+    if missing:
+        raise ValueError(f"{len(missing)} testing accident clip(s) have no "
+                         f"hidden_toa_test value, e.g. {missing[:5]}")
+    for r in targets:
+        r["toa_frame"] = r["n_frames"] - 1 + int(round(offsets[r["clip_id"]] * r["fps"]))
+        r["toa_source"] = "hidden_toa_test"
+    return len(targets)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -121,10 +160,16 @@ def main():
     ap.add_argument("--fps", type=float, default=DEFAULT_FPS)
     ap.add_argument("--no_read_shapes", action="store_true",
                     help="assume 50 frames instead of reading each .npy header")
+    ap.add_argument("--hidden_toa_dir", default="",
+                    help="folder of <clip_id>.txt files: seconds between the end of a "
+                         "testing accident clip and the real crash. Without it, "
+                         "the crash is assumed to be on the last frame")
     args = ap.parse_args()
 
     if not os.path.isdir(args.feat_root):
         sys.exit(f"error: --feat_root not found: {args.feat_root}")
+    if args.hidden_toa_dir and not os.path.isdir(args.hidden_toa_dir):
+        sys.exit(f"error: --hidden_toa_dir not found: {args.hidden_toa_dir}")
 
     print(f"scanning {args.feat_root} ...")
     records = scan_clips(args.feat_root, read_shapes=not args.no_read_shapes)
@@ -134,6 +179,9 @@ def main():
     for rec in records:
         rec["fps"] = args.fps
         assign_toa(rec)
+    if args.hidden_toa_dir:
+        n = apply_hidden_toa(records, read_hidden_toa(args.hidden_toa_dir))
+        print(f"real crash time applied to {n} testing accident clips")
 
     # --- integrity checks -------------------------------------------------
     ids = [r["clip_id"] for r in records]
@@ -170,6 +218,12 @@ def main():
     print("toa_source:")
     for k, v in sorted(by_source.items()):
         print(f"  {k:18s} {v:6d}")
+    toa_frames = {}
+    for r in records:
+        if r["split"] == "testing" and r["label"] == 1:
+            toa_frames[r["toa_frame"]] = toa_frames.get(r["toa_frame"], 0) + 1
+    print("testing accident clips by toa_frame: "
+          + ", ".join(f"{k}: {v}" for k, v in sorted(toa_frames.items())))
     print(f"\nclip lengths present: {lengths}")
 
 
