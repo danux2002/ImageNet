@@ -62,8 +62,9 @@ def get_args(argv=None):
     d.add_argument("--mp4_root", nargs="+", required=True, help="one or more roots holding <split>/<cls>/<id>.mp4")
     d.add_argument("--feat_root", required=True, help="teacher features <feat_root>/<split>/<cls>/<id>.npy")
     d.add_argument("--split_dir", default=str(REPO / "kd_splits"))
-    d.add_argument("--split_mode", default="class", choices=["class", "grouped"],
-                   help="class = Nexar split; grouped = DoTA split grouped by source video (DoTA contract §5)")
+    d.add_argument("--split_mode", default="class", choices=["class", "class_pn", "grouped"],
+                   help="class = Nexar split; class_pn = same rule in the MoViNet class order (positive, "
+                        "negative), used for DADA so both students write identical kd_splits_dada; grouped = DoTA split grouped by source video (DoTA contract §5)")
     d.add_argument("--pool_list", default="",
                    help="DoTA: keep only training clips whose stem is in this file (splits_dota/train_split.txt)")
     d.add_argument("--toa_dir", default="", help="DoTA: toas/ folder -> KD-val cosine before/after the accident")
@@ -292,7 +293,8 @@ def prepare_data(a, out_dir):
         check_dota_groups(pool)
         train_keys, val_keys = make_kd_split_grouped(pool)
     else:
-        train_keys, val_keys = make_kd_split(pool)
+        order = ("positive", "negative") if a.split_mode == "class_pn" else ("negative", "positive")
+        train_keys, val_keys = make_kd_split(pool, class_order=order)
     train_keys, val_keys = write_or_check_split(train_keys, val_keys, a.split_dir)
     print("[data]", split_report(train_keys, val_keys))
     tr, va = select(clips, train_keys), select(clips, val_keys)

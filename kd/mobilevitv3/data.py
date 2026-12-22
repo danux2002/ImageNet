@@ -208,7 +208,8 @@ def load_clip_index(path: str) -> List[Clip]:
 # --------------------------------------------------------------------------------------
 # KD split (contract §4)
 # --------------------------------------------------------------------------------------
-def make_kd_split(keys: Iterable[str], seed: int = 42, val_frac: float = 0.1) -> Tuple[List[str], List[str]]:
+def make_kd_split(keys: Iterable[str], seed: int = 42, val_frac: float = 0.1,
+                  class_order: Sequence[str] = ("negative", "positive")) -> Tuple[List[str], List[str]]:
     """Stratified 90/10 split of the `training` clips.
 
     Exact rule (person A must use the same, or simply compare files):
@@ -217,11 +218,14 @@ def make_kd_split(keys: Iterable[str], seed: int = 42, val_frac: float = 0.1) ->
           lst = sorted(training keys of that class); rng.shuffle(lst)
           n_val = round(val_frac * len(lst)); val += lst[:n_val]; train += lst[n_val:]
       both lists are returned sorted. Lines look like "training/positive/00001".
+
+    class_order=("positive", "negative") reproduces kd/movinet/data.py make_kd_split exactly
+    (DADA plans: both students must write identical kd_splits_dada/*.txt).
     """
     keys = sorted(k for k in keys if k.startswith("training/"))
     rng = random.Random(seed)
     train, val = [], []
-    for cls in sorted(CLASSES):
+    for cls in class_order:
         lst = sorted(k for k in keys if k.split("/")[1] == cls)
         rng.shuffle(lst)
         n_val = int(round(val_frac * len(lst)))
