@@ -174,7 +174,55 @@ def make_kd_split(rows, out_dir, val_frac=0.1, seed=42):
         val += ids[:n_val]
         train += ids[n_val:]
     train, val = sorted(train), sorted(val)
+    return write_or_check_split(train, val, out_dir, f"seed {seed}, val_frac {val_frac}")
 
+
+# ---- DoTA (docs/kd/dota/KD_SHARED_CONTRACT_DOTA.md §5), pasted verbatim from the contract ----
+def make_kd_split_grouped(keys, seed=42, val_frac=0.1):
+    """keys like 'training/positive/0RJPQ_97dcs_001878'. Returns (train, val), both sorted."""
+    keys = sorted(k for k in keys if k.startswith("training/"))
+    group = lambda k: k.split("/")[2][:11]
+    groups = sorted({group(k) for k in keys})
+    rng = random.Random(seed)
+    rng.shuffle(groups)
+    n_target = int(round(val_frac * len(keys)))
+    val_groups, n_val = set(), 0
+    for g in groups:
+        if n_val >= n_target:
+            break
+        val_groups.add(g)
+        n_val += sum(group(k) == g for k in keys)
+    val = sorted(k for k in keys if group(k) in val_groups)
+    train = sorted(k for k in keys if group(k) not in val_groups)
+    return train, val
+
+
+def check_dota_groups(keys):
+    """Contract §5: the first 11 characters of a DoTA stem are the YouTube id, followed by '_'."""
+    stems = [k.replace("\\", "/").split("/")[-1] for k in keys]
+    bad = [s for s in stems if len(s) < 12 or s[11] != "_"]
+    if bad:
+        raise ValueError(f"{len(bad)} clip ids do not start with an 11-character YouTube id + '_', e.g. {bad[:5]} "
+                         f"(contract §5: agree on a grouping rule before continuing)")
+    print(f"grouping check: {len(stems)} clips from {len({s[:11] for s in stems})} source videos")
+
+
+def split_balance(train, val):
+    """Print class counts and the positive share of kd_train / kd_val (contract §5: within 5 points)."""
+    def share(lst):
+        pos = sum(k.split("/")[1] == "positive" for k in lst)
+        return pos, len(lst) - pos, pos / max(1, len(lst))
+    (tp, tn, ts), (vp, vn, vs) = share(train), share(val)
+    groups = lambda lst: len({k.split("/")[2][:11] for k in lst})
+    print(f"kd_train: {tp} pos / {tn} neg ({ts:.1%} pos, {groups(train)} groups) | "
+          f"kd_val: {vp} pos / {vn} neg ({vs:.1%} pos, {groups(val)} groups)")
+    if abs(ts - vs) > 0.05:
+        print(f"WARNING: positive share differs by {abs(ts - vs):.1%} (> 5 points, contract §5): "
+              f"tell the other person before training")
+
+
+def write_or_check_split(train, val, out_dir, note=""):
+    """Write kd_train.txt / kd_val.txt, or, if they exist, check that they are identical (raise if not)."""
     os.makedirs(out_dir, exist_ok=True)
     for name, lst in (("kd_train.txt", train), ("kd_val.txt", val)):
         p = os.path.join(out_dir, name)
@@ -186,8 +234,17 @@ def make_kd_split(rows, out_dir, val_frac=0.1, seed=42):
         else:
             with open(p, "w") as f:
                 f.write("\n".join(lst) + "\n")
-    print(f"KD split: train {len(train)}  val {len(val)}  (seed {seed}, val_frac {val_frac})  -> {out_dir}")
+    print(f"KD split: train {len(train)}  val {len(val)}  ({note})  -> {out_dir}")
     return train, val
+
+
+def read_toa(toa_dir, stem):
+    """Accident frame of a positive clip, read exactly as dataset_dota.py:102-112 does. None if missing."""
+    p = os.path.join(toa_dir, stem + ".txt")
+    if not os.path.exists(p):
+        return None
+    with open(p) as f:
+        return int(f.read())
 
 
 def read_split(path):

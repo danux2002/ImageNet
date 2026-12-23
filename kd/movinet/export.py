@@ -45,6 +45,7 @@ def main():
     check = set(random.Random(0).sample(range(len(ds)), min(5, len(ds))))
     kept = {}
     cos_by_bucket = defaultdict(list)
+    mse_by_bucket = defaultdict(list)
     written = skipped = 0
     with torch.no_grad():
         for i, (frames, target, rel) in enumerate(dl):
@@ -54,9 +55,10 @@ def main():
                 skipped += 1
                 continue
             s = model(frames.to(device)).float()            # fp32, teacher scale, (1,50,768)
-            cos, _, _ = frame_metrics(s, target.to(device), mean, std)
+            cos, _, mse_norm = frame_metrics(s, target.to(device), mean, std)
             r = ds.items[i]
             cos_by_bucket[(r["split"], r["cls"])].append(cos.mean().item())
+            mse_by_bucket[(r["split"], r["cls"])].append(mse_norm.mean().item())
             arr = s[0].cpu().numpy().astype(np.float32)
             assert arr.shape == (50, 768) and np.isfinite(arr).all(), (rel, arr.shape)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -72,10 +74,10 @@ def main():
         back = np.load(p)
         assert back.dtype == np.float32 and back.shape == (50, 768) and np.allclose(back, arr), p
     print(f"verified {len(kept)} random files after reload")
-    print("student vs teacher cosine (mean over clips):")
+    print("student vs teacher (mean over clips written this run; normalised MSE in teacher-stats space):")
     for k in sorted(cos_by_bucket):
         v = cos_by_bucket[k]
-        print(f"  {k[0]:9s} {k[1]:9s} n={len(v):5d}  cos {np.mean(v):.4f}")
+        print(f"  {k[0]:9s} {k[1]:9s} n={len(v):5d}  cos {np.mean(v):.4f}  mse_norm {np.mean(mse_by_bucket[k]):.4f}")
 
 
 if __name__ == "__main__":

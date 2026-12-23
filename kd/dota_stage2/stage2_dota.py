@@ -17,6 +17,14 @@ Modes
          and the training loop of train_dota.py copied unchanged (Adam 1e-4, wd 5e-4, MultiStepLR(25, 0.5),
          loss on logits[:toa], one optimiser step per 3 videos, test every epoch, best epoch by test AP).
   cv5:   cross_validate_dota.py unchanged on splits_dota/split.txt (5-fold, VAGNet's DoTA protocol).
+  fold:  --fold k --folds_dir kd_splits_dota/folds: the fixed loop (run_fixed, unchanged) on fold k of the
+         grouped folds (contract §12; train = fold_{k}_train.txt, test = fold_{k}_test.txt). The folds are
+         regenerated from split.txt first and the run aborts if they differ from the committed files.
+         Writes summary.json and summary_fold{k}.json.
+
+Fold helpers (no training, no torch)
+  --write_folds DIR   write/check the grouped folds from <meta_root>/splits_dota/split.txt (needs only that file)
+  --aggregate DIR...  mean ± std over the summary_fold*.json found in DIR (and its subfolders)
 
 Features are read through a symlink view <out_dir>/feat_view/<cls>/<id>.npy built from --feat_root, which
 may be the flat teacher set or a student export tree (<split>/<cls>/<id>.npy). Before training every clip of
@@ -41,6 +49,9 @@ import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from folds import fold_report, folds_for_meta, read_fold, write_or_check_folds  # noqa: E402
+
 CLASSES = ("positive", "negative")
 
 
@@ -156,18 +167,22 @@ def prepare(a):
     obj_index = index_files(mp["obj_feat"], ".npz")
     feat_index = index_files(a.feat_root, ".npy")
     print(f"[index] obj_feat .npz: {len(obj_index)}   feature .npy under {a.feat_root}: {len(feat_index)}")
-    names = {"fixed": ("train_split.txt", "test_split.txt"), "cv5": ("split.txt",)}[a.mode]
+    if a.mode == "fold":
+        tr, te = read_fold(a.folds_dir, a.fold)
+        sources = [("train_split.txt", tr, f"fold_{a.fold}_train.txt"), ("test_split.txt", te, f"fold_{a.fold}_test.txt")]
+    else:
+        names = {"fixed": ("train_split.txt", "test_split.txt"), "cv5": ("split.txt",)}[a.mode]
+        sources = [(n, [l for l in Path(mp["splits"], n).read_text().splitlines() if l.strip()], n) for n in names]
     out = {"meta": mp, "splits": {}, "dropped": {}}
-    for name in names:
-        lines = [l for l in Path(mp["splits"], name).read_text().splitlines() if l.strip()]
+    for name, lines, label in sources:
         good, bad = resolve_split(lines, mp, obj_index, feat_index)
         n_pos = sum(r[2] == "positive" for r in good)
-        print(f"[check] {name}: {len(lines)} listed, {len(good)} usable ({n_pos} pos / {len(good) - n_pos} neg), "
+        print(f"[check] {label}: {len(lines)} listed, {len(good)} usable ({n_pos} pos / {len(good) - n_pos} neg), "
               f"{len(bad)} with problems")
         for line, why in bad[:10]:
             print(f"    {line}: {why}")
         if bad and not a.drop_missing:
-            raise SystemExit(f"{len(bad)} clips of {name} cannot be loaded (see above). Fix the paths, or pass "
+            raise SystemExit(f"{len(bad)} clips of {label} cannot be loaded (see above). Fix the paths, or pass "
                              f"--drop_missing 1 to train without them (then use the SAME clips for every row).")
         build_view(good, feat_index, Path(a.out_dir) / "feat_view")
         key = Path(name).stem
@@ -331,12 +346,75 @@ def run_cv5(a, prep):
             "mean_mtta_over_folds": float(tta[-1]) if tta else None, "n_best_ap_lines": len(fold_best)}
 
 
-def main():
+# --------------------------------------------------------------------------------------- grouped folds
+AGG_KEYS = ("best_ap", "mtta_at_best", "mean_ap_over_epochs", "tta_r80_at_best", "last_ap")
+
+
+def aggregate(dirs, out_dir=""):
+    """Mean ± std over the fold summaries (summary_fold{k}.json) found in dirs and their subfolders."""
+    by_fold = {}
+    for d in dirs:
+        for p in sorted(set(Path(d).glob("summary_fold*.json")) | set(Path(d).glob("*/summary_fold*.json"))):
+            s = json.loads(p.read_text())
+            k = s.get("fold")
+            if k in by_fold and Path(by_fold[k]["_path"]).resolve() != p.resolve():
+                raise SystemExit(f"fold {k} found twice: {by_fold[k]['_path']} and {p}")
+            s["_path"] = str(p)
+            by_fold[k] = s
+    if not by_fold:
+        raise SystemExit(f"no summary_fold*.json under {dirs}")
+    folds = sorted(by_fold)
+    feats = {by_fold[k].get("feat_root") for k in folds}
+    epochs = {by_fold[k].get("args", {}).get("num_epochs") for k in folds}
+    causal = {by_fold[k].get("args", {}).get("causal_mask") for k in folds}
+    print(f"[aggregate] folds {folds}")
+    for k in folds:
+        s = by_fold[k]
+        print(f"  fold {k}: best AP {s['best_ap']:.2f} (epoch {s['best_epoch']})  mTTA {s['mtta_at_best']:.3f}  "
+              f"mean AP {s['mean_ap_over_epochs']:.2f}  n_train {s['n_train']}  n_test {s['n_test']}  ({s['_path']})")
+    if len(feats) > 1 or len(epochs) > 1 or len(causal) > 1:
+        print(f"WARNING: folds differ in feat_root {feats} / num_epochs {epochs} / causal_mask {causal}")
+    if len(folds) != 5:
+        print(f"WARNING: {len(folds)} folds found, expected 5: the mean is not the 5-fold result yet")
+    res = {"folds": folds, "n_folds": len(folds), "feat_root": sorted(map(str, feats)),
+           "num_epochs": sorted(map(str, epochs)), "causal_mask": sorted(map(str, causal))}
+    for key in AGG_KEYS:
+        v = [float(by_fold[k][key]) for k in folds if by_fold[k].get(key) is not None]
+        if v:
+            res[key + "_mean"], res[key + "_std"] = float(np.mean(v)), float(np.std(v))
+    print(f"[aggregate] best AP {res['best_ap_mean']:.2f} ± {res['best_ap_std']:.2f}   "
+          f"mTTA at best {res['mtta_at_best_mean']:.3f} ± {res['mtta_at_best_std']:.3f}   "
+          f"mean AP over epochs {res['mean_ap_over_epochs_mean']:.2f} ± {res['mean_ap_over_epochs_std']:.2f}  "
+          f"(std over folds, ddof 0; 5-fold grouped by source video)")
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+        Path(out_dir, "aggregate.json").write_text(json.dumps(res, indent=1))
+        print(f"[aggregate] written {Path(out_dir, 'aggregate.json')}")
+    return res
+
+
+def check_folds(a):
+    """Regenerate the grouped folds from split.txt and compare them with the committed files (raise if different)."""
+    f = folds_for_meta(a.meta_root, k=a.n_folds)
+    fold_report(f)
+    shas = write_or_check_folds(f, a.folds_dir, write=False)
+    print(f"[folds] {a.folds_dir} matches the regenerated folds; fold {a.fold} test file sha256 "
+          f"{shas[f'fold_{a.fold}_test.txt']}")
+
+
+def build_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--meta_root", required=True, help="folder with obj_feat/, frames_stats/, toas/, splits_dota/")
-    ap.add_argument("--feat_root", required=True, help="(50,768) features: flat <cls>/<id>.npy or a tree")
-    ap.add_argument("--out_dir", required=True)
-    ap.add_argument("--mode", default="fixed", choices=["fixed", "cv5"])
+    ap.add_argument("--meta_root", help="folder with obj_feat/, frames_stats/, toas/, splits_dota/")
+    ap.add_argument("--feat_root", help="(50,768) features: flat <cls>/<id>.npy or a tree")
+    ap.add_argument("--out_dir", default="")
+    ap.add_argument("--mode", default="fixed", choices=["fixed", "cv5", "fold"])
+    ap.add_argument("--fold", type=int, default=0, help="--mode fold: fold number 1..n_folds")
+    ap.add_argument("--folds_dir", default="kd_splits_dota/folds", help="committed grouped folds (contract §12)")
+    ap.add_argument("--write_folds", default="", metavar="DIR",
+                    help="write (or check) the grouped folds from <meta_root>/splits_dota/split.txt, then exit")
+    ap.add_argument("--aggregate", nargs="+", default=None, metavar="DIR",
+                    help="mean ± std of the summary_fold*.json under these folders, then exit "
+                         "(aggregate.json goes to --out_dir if given)")
     ap.add_argument("--num_epochs", type=int, default=20)
     ap.add_argument("--n_folds", type=int, default=5)
     ap.add_argument("--fps", type=int, default=10)
@@ -352,14 +430,40 @@ def main():
                          "different model: then run the teacher and every student with 1)")
     ap.add_argument("--drop_missing", type=int, default=0)
     ap.add_argument("--prepare_only", action="store_true", help="only check the inputs and build the view")
-    a = ap.parse_args()
+    return ap
+
+
+def main(argv=None):
+    ap = build_parser()
+    a = ap.parse_args(argv)
+    if a.aggregate:
+        return aggregate(a.aggregate, a.out_dir)
+    if a.write_folds:
+        if not a.meta_root:
+            ap.error("--write_folds needs --meta_root")
+        f = folds_for_meta(a.meta_root, k=a.n_folds)
+        fold_report(f)
+        for name, h in write_or_check_folds(f, a.write_folds, write=True).items():
+            print(f"{h}  {Path(a.write_folds, name)}")
+        print("[folds] commit these files and post the sha256 of the test files (contract §11, question 6)")
+        return
+    missing = [k for k in ("meta_root", "feat_root", "out_dir") if not getattr(a, k)]
+    if missing:
+        ap.error("missing " + ", ".join("--" + k for k in missing))
+    if a.mode == "fold":
+        if not 1 <= a.fold <= a.n_folds:
+            ap.error(f"--mode fold needs --fold 1..{a.n_folds}")
+        check_folds(a)
     os.makedirs(a.out_dir, exist_ok=True)
     prep = prepare(a)
     Path(a.out_dir, "prepare.json").write_text(json.dumps(prep, indent=1))
     if a.prepare_only:
         return
-    res = run_fixed(a, prep) if a.mode == "fixed" else run_cv5(a, prep)
+    res = run_fixed(a, prep) if a.mode in ("fixed", "fold") else run_cv5(a, prep)
     res.update(feat_root=a.feat_root, args=vars(a))
+    if a.mode == "fold":
+        res.update(mode="fold", fold=a.fold, folds_dir=a.folds_dir)
+        Path(a.out_dir, f"summary_fold{a.fold}.json").write_text(json.dumps(res, indent=1))
     Path(a.out_dir, "summary.json").write_text(json.dumps(res, indent=1))
     print("[summary]", json.dumps({k: v for k, v in res.items() if k != "args"}, indent=1))
 
