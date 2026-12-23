@@ -23,6 +23,10 @@ toa_source values
     npz_labels       read from a per-frame accident flag inside the object-feature
                      .npz (only if those files are available).
     csv              read from Nexar's train.csv time_of_event (not yet available).
+    hidden_toa       testing positives only: impact lies `offset` seconds AFTER the
+                     last frame, with offset read from hidden_toa_test/<clip_id>.txt
+                     (e.g. 0.5). toa_frame = (n_frames - 1) + round(offset * fps),
+                     so it can be >= n_frames. Targets then end at `offset`, not 0.
     negative         non-accident clip, no impact.
 
 Filtering on this column tells you how many clips have verified timings versus
@@ -97,7 +101,18 @@ def scan_clips(feat_root, read_shapes=True):
     return records
 
 
-def assign_toa(rec, source="trim_convention"):
+def load_hidden_toa(hidden_dir):
+    """Read {clip_id}.txt files (one float, seconds from last frame to impact)."""
+    offsets = {}
+    for fname in os.listdir(hidden_dir):
+        if not fname.endswith(".txt"):
+            continue
+        with open(os.path.join(hidden_dir, fname)) as f:
+            offsets[os.path.splitext(fname)[0]] = float(f.read().strip())
+    return offsets
+
+
+def assign_toa(rec, source="trim_convention", hidden=None):
     """Fill in toa_frame / toa_source for one record.
 
     Under the trim convention, positive clips end at impact, so the accident is
@@ -109,6 +124,10 @@ def assign_toa(rec, source="trim_convention"):
     else:
         rec["toa_frame"] = rec["n_frames"] - 1
         rec["toa_source"] = source
+        if hidden is not None and rec["split"] == "testing" \
+                and rec["clip_id"] in hidden:
+            rec["toa_frame"] += int(round(hidden[rec["clip_id"]] * rec["fps"]))
+            rec["toa_source"] = "hidden_toa"
     return rec
 
 
@@ -119,6 +138,8 @@ def main():
                     help="root holding {training,testing}/{positive,negative}/*.npy")
     ap.add_argument("--out", default="labels_nexar/nexar_tta_manifest.csv")
     ap.add_argument("--fps", type=float, default=DEFAULT_FPS)
+    ap.add_argument("--hidden_toa_dir", default=None,
+                    help="folder of <clip_id>.txt offsets (seconds) for testing positives")
     ap.add_argument("--no_read_shapes", action="store_true",
                     help="assume 50 frames instead of reading each .npy header")
     args = ap.parse_args()
@@ -131,9 +152,13 @@ def main():
     if not records:
         sys.exit("error: no .npy clips found")
 
+    hidden = load_hidden_toa(args.hidden_toa_dir) if args.hidden_toa_dir else None
     for rec in records:
         rec["fps"] = args.fps
-        assign_toa(rec)
+        assign_toa(rec, hidden=hidden)
+    if hidden is not None:
+        used = sum(r["toa_source"] == "hidden_toa" for r in records)
+        print(f"hidden_toa applied to {used} of {len(hidden)} files")
 
     # --- integrity checks -------------------------------------------------
     ids = [r["clip_id"] for r in records]
