@@ -18,6 +18,7 @@ This file **extends** the Nexar contract, [../KD_SHARED_CONTRACT.md](../KD_SHARE
 | Accident time | last frame (assumed) | per clip in `toas/<id>.txt`, usually in the middle of the clip |
 | Stage 2 | `train_nexar.py` (classification) | `kd/dota_stage2/stage2_dota.py` (shared; classification: AP and mTTA): `dataset_dota.CrossValDataset` + the `train_dota.py` training loop on `train_split.txt` / `test_split.txt` (§8). There is no TTA-regression trainer for DoTA, so the MAE/RMSE/R² columns are not part of this contract. |
 | Label rule | `neg` in the filename | same (`dataset_dota.py:128`) |
+| Evaluation modes | one (train / test) | **three**, chosen by `MODE`: `official` (train/test split), `kfold` (one student per grouped fold), `cross` (DoTA ↔ DADA). See §12. `official` is the protocol of §4–§8 unchanged. |
 
 ## 1. Working in parallel
 
@@ -43,9 +44,22 @@ This file **extends** the Nexar contract, [../KD_SHARED_CONTRACT.md](../KD_SHARE
 DOTA_VIDEO_ROOT   = ""   # folder holding training/ and testing/ with .avi files   (auto: **/dota_videos)
 DOTA_TEACHER_ROOT = ""   # VideoMAE-V2 teacher, flat <root>/<positive|negative>/<id>.npy, (50,768)
 DOTA_META_ROOT    = ""   # folder with obj_feat/, frames_stats/, toas/, splits_dota/, obj_idx_to_labels.json
-SPLIT_DIR         = "kd_splits_dota"                   # inside the repo clone
-OUT_ROOT          = "/kaggle/working/kd_dota_<model>"   # movinet | mobilevitv3
+# cross mode only (§12): the DADA side; auto-detected by "dada" in the path
+DADA_VIDEO_ROOT   = ""   # dada_videos/, flat <positive|negative>/<id>.mp4
+DADA_TEACHER_ROOT = ""   # DADA VideoMAE-V2 features, flat <positive|negative>/<id>.npy, (50,768)
+DADA_META_ROOT    = ""   # folder with obj_feat/, frames_stats/, toas/, splits_dota/ (DADA)
+
+MODE      = "official"       # official | kfold | cross   (§12)
+FOLD      = 1                # kfold only: 1..5, one Kaggle run per fold
+CROSS_DIR = "dota_to_dada"   # cross only: dota_to_dada | dada_to_dota
+RUN_TAG   = {"official": "official", "kfold": f"fold{FOLD}", "cross": CROSS_DIR}[MODE]
+SPLIT_DIR = "kd_splits_dota" if MODE == "official" else f"kd_splits_dota_{RUN_TAG}"   # inside the repo clone
+FOLDS_DIR = "kd_splits_dota/folds"                                    # grouped folds, committed once (§12)
+STAGE     = f"/kaggle/working/stage_dota_{RUN_TAG}"                   # staged training/testing tree (§12)
+OUT_ROOT  = f"/kaggle/working/kd_dota_<model>_{RUN_TAG}"              # movinet | mobilevitv3
 ```
+
+`official` keeps `SPLIT_DIR = "kd_splits_dota"`, so a split that is already committed stays valid.
 
 Auto-detection: copy the `find_dirs` / `pick` / `is_768_features` / `find_meta` / `find_teacher` helpers from section 2 of `notebooks/kd_dota_mobilevitv3_kaggle.ipynb`. They find
 - the folder named `dota_videos` that contains `training/`;
@@ -110,6 +124,7 @@ def make_kd_split_grouped(keys, seed=42, val_frac=0.1):
     return train, val
 ```
 
+- **In every mode (§12)** the same function is applied to the clips staged under `training/` for that mode, and the result is written to that mode's `SPLIT_DIR`. In `official` mode the staged keys are exactly today's pool, so the split is identical to `kd_splits_dota/`.
 - Print the class counts of kd_train and kd_val and the number of groups. The class balance is not forced; it is accepted if the positive share of kd_val is within 5 points of kd_train's. If it is not, tell the other person before training.
 - Whoever gets here first writes `kd_splits_dota/kd_train.txt` and `kd_splits_dota/kd_val.txt` (one key per line), commits them, and posts their SHA-256. The other person's code regenerates the split and **raises** if it differs from the committed files (both Nexar codebases already do this).
 - Nexar note: the two Nexar `make_kd_split` functions shuffle the classes in a different order (MoViNet positive then negative, MobileViTv3 negative then positive), so the same seed gives two different splits. Compare the two Nexar `kd_splits/` files before the Nexar numbers go into the final report. The grouped rule above has no class loop, so it does not have this problem.
@@ -125,6 +140,12 @@ def make_kd_split_grouped(keys, seed=42, val_frac=0.1):
 - Export **all** paired clips (training and testing) to `<out_root>/<split>/<cls>/<id>.npy`, float32, (50, 768). This is a tree, unlike the flat teacher; the Stage-2 runner reads both layouts through the same symlink view, so the two are treated identically. Reload 5 random files and compare them with the in-memory output.
 - From the same pass, report the student-vs-teacher mean cosine and normalised MSE for each of the four buckets. The **testing** buckets are the Stage-1 test result (on Nexar this was a separate notebook; here it is part of the export). `kd/mobilevitv3/eval_stage1.py` adds kd_val, cosine by frame, the cosine before / from the accident and teacher-only reference scores.
 - Run the §3 Stage-2 input check against the export folder before Stage 2.
+- **Per mode (§12):** "testing" means the clips staged under `testing/`:
+  - `official`: `test_split.txt`
+  - `kfold`: the fold-k test clips
+  - `cross`: every clip of the other dataset
+
+  The run fails unless the number of exported `testing/` files equals the number of eval clips that staging found. The Stage-1 test row is filled **before** any Stage-2 run.
 
 ## 8. Stage 2 (identical procedure)
 
@@ -132,6 +153,13 @@ def make_kd_split_grouped(keys, seed=42, val_frac=0.1):
 
 - **`--mode fixed` (main).** `CrossValDataset` on `splits_dota/train_split.txt` (train) and `test_split.txt` (test), with `train_dota.py`'s training loop copied unchanged: `Img_Trans_Multi_Graph_Net`, Adam 1e-4, weight decay 5e-4, `MultiStepLR(25, 0.5)`, CE on `logits[:toa]`, one optimiser step per 3 videos, test after every epoch, best epoch by test AP, seed 0. Use 20 epochs, as on Nexar Stage 2.
 - **`--mode cv5` (optional).** `cross_validate_dota.py` unchanged on `split.txt` (5-fold, VAGNet's DoTA protocol). The students were distilled on the training clips, which then appear in CV test folds, so report it only as a secondary number.
+- **`--mode fold` (new, for `kfold` and `dada_to_dota`, §12).** `--fold k --folds_dir kd_splits_dota/folds`:
+  - reads `fold_{k}_train.txt` and `fold_{k}_test.txt`
+  - writes them as the train and test split of a split folder
+  - runs the `fixed` loop (`run_fixed`) unchanged, with the same seed, epochs, `ENV` and causal-mask rule
+  - writes `summary_fold{k}.json`
+
+  `--aggregate <out_dir>...` reads the five summaries and reports the mean ± std of best AP, mTTA at best, and mean AP over epochs. `cross_validate_dota.py` is not used and not edited for this.
 - Features are read through a symlink view `<out>/feat_view/<cls>/<id>.npy`, built the same way from the flat teacher or a student export tree. The object-feature size (`--input_dim`) is read from `obj_feat`.
 - **Environment: torch 2.0 from `requirements.txt` (`ENV = "pinned"`, as the Nexar Stage-2 runs).** VAGNet calls its transformer with `is_causal=True` and no mask (`models/transnet_model.py:109`, `causal_mask=False` by default). torch 2.0 accepts that; newer torch raises "Need attn_mask if specifying the is_causal hint" (seen while testing this runner on torch 2.10). If the pinned install fails on Kaggle's Python, use `ENV = "current"` (`--causal_mask 1`, an explicit causal mask). That is a slightly different model, so then run **every** row in that mode and record it.
 
@@ -140,11 +168,20 @@ def make_kd_split_grouped(keys, seed=42, val_frac=0.1):
 
 ## 9. Report table (both fill the same columns)
 
-| Model | Variant | KD-val cos ↑ | KD-val MSE (norm) ↓ | Test cos ↑ (all / pos / neg) | AP best ↑ | mTTA at best ↑ | AP mean over epochs ↑ | Params (M) | GFLOPs / frame | FPS GPU | FPS CPU |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| VideoMAE-V2 (teacher) | base or fine-tuned (§3) | 1.0 | 0 | 1.0 | | | | | | | |
-| MoViNet | A0-stream | | | | | | | | | | |
-| MobileViTv3 | S (v2) | | | | | | | | | | |
+| RUN_TAG (§12) | Model | Variant | KD-val cos ↑ | KD-val MSE (norm) ↓ | Test cos ↑ (all / pos / neg) | AP best ↑ | mTTA at best ↑ | AP mean over epochs ↑ | Params (M) | GFLOPs / frame | FPS GPU | FPS CPU |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| official | VideoMAE-V2 (teacher) | base or fine-tuned (§3) | 1.0 | 0 | 1.0 | | | | | | | |
+| official | MoViNet | A0-stream | | | | | | | | | | |
+| official | MobileViTv3 | S (v2) | | | | | | | | | | |
+
+- **More rows per mode:** the same three rows are repeated for each `RUN_TAG`:
+  - `fold1` … `fold5`, plus a **kfold mean ± std** row
+  - `dota_to_dada` (Stage 2 on DADA)
+  - `dada_to_dota` (Stage 2 on DoTA)
+- **Teacher rows:** each block gets its own teacher row. The DoTA teacher's `--mode fold` runs serve both the kfold block and the `dada_to_dota` block.
+- **Two columns change meaning outside `official`:**
+  - KD-val columns: they come from the run that trained the student.
+  - "Test cos": for `kfold` it means the fold-k test clips; for `cross` it means the other dataset.
 
 - Params, GFLOPs per frame and FPS do not depend on the dataset. If the variant and input size are the same as on Nexar, copy the Nexar numbers and mark them "(Nexar run)". Re-measure only if something changed.
 - Write the pre/post-accident cosine (§6) under the table.
@@ -164,3 +201,84 @@ def make_kd_split_grouped(keys, seed=42, val_frac=0.1):
 | 3 | What is in `i3d_feat/` of the SFast dataset (shape, layout)? | Not needed any more (the teacher is the dataset in row 1) |
 | 4 | `--input_dim` of `obj_feat` | Read automatically by `stage2_dota.py` (`prepare.json`) |
 | 5 | Teacher-baseline Stage-2 flags and AP (row 1 of §9) | |
+| 6 | Grouped folds committed in `kd_splits_dota/folds/` (§12)? SHA-256 of the five test files? | |
+| 7 | New shared code agreed by both people and merged? `kd/dota_stage2/folds.py`, `stage2_dota.py --write_folds` / `--mode fold` / `--aggregate`, `stage_dada.py --test_video_root` / `--test_feat_root` / `--group11` | |
+
+## 12. Evaluation modes (`MODE`)
+
+**Why:** VAGNet is evaluated on DoTA with 5-fold cross-validation. A student distilled on `train_split.txt` has seen clips that then fall into CV test folds (the `cv5` caveat in §8). The three modes give results without that leak:
+
+| `MODE` / `RUN_TAG` | Student pool (staged `training/`) | Stage-1 test (staged `testing/`) | Stage 2 |
+|---|---|---|---|
+| `official` | DoTA `train_split.txt` | DoTA `test_split.txt` | `stage2_dota.py --mode fixed` (§8, as before) |
+| `kfold` / `fold{k}` | grouped fold-k train clips (DoTA) | grouped fold-k test clips | `stage2_dota.py --mode fold --fold k`, k = 1..5, then `--aggregate` |
+| `cross` / `dota_to_dada` | **all** DoTA (`split.txt`) | **all** DADA (`split.txt`) | DADA: `cross_validate_dada.py` unchanged (DADA's 5-fold, grouped by `<prefix>-video`) on the flat student export; teacher the same way |
+| `cross` / `dada_to_dota` | — (the student trained on all DADA in the DADA plans) | **all** DoTA | DoTA: `stage2_dota.py --mode fold`, k = 1..5, on that student's DoTA export; teacher = the kfold teacher runs |
+
+- `official` is the main protocol of §4–§8 and stays valid.
+- `cross` is the supervisor's suggestion: the student never sees the dataset VAGNet is evaluated on.
+- `kfold` costs 5 student trainings. Run it only if 5-fold numbers are needed.
+- Suggested order: `official` → `cross` → `kfold`.
+
+### Grouped folds (written once, read by everyone)
+
+VAGNet's own DoTA CV (`cross_validate_dota.py`) uses plain `KFold`, so clips cut from one YouTube video land in different folds. In `kfold` mode that would let student k train on the same scene it is tested on. The folds are therefore grouped by source video (`stem[:11]`), as the KD split already is (§5). They are **not** the paper's folds; the report says "5-fold, grouped by source video". The function uses no sklearn, so every environment (Kaggle's current one, the pinned Stage-2 one) gives the same folds. Paste it **verbatim** into `kd/dota_stage2/folds.py`:
+
+```python
+import random
+
+def make_folds_grouped(stems, k=5, seed=42):
+    """Stems of splits_dota/split.txt -> [(train, test)] for folds 1..k, both sorted.
+    Grouped by source video (stem[:11], the YouTube id); no sklearn, so any environment gives the same folds."""
+    stems = sorted(set(stems))
+    bad = [s for s in stems if len(s) < 12 or s[11] != "_"]
+    assert not bad, f"{len(bad)} stems without an 11-character YouTube id, e.g. {bad[:3]}"
+    groups = {}
+    for s in stems:
+        groups.setdefault(s[:11], []).append(s)
+    order = sorted(groups)
+    random.Random(seed).shuffle(order)
+    folds, sizes = [[] for _ in range(k)], [0] * k
+    for g in order:                                   # each group goes to the fold with the fewest clips so far
+        i = min(range(k), key=lambda j: (sizes[j], j))
+        folds[i] += groups[g]
+        sizes[i] += len(groups[g])
+    return [(sorted(s for j in range(k) if j != i for s in folds[j]), sorted(folds[i])) for i in range(k)]
+```
+
+- **Input:** the stems of `splits_dota/split.txt`, with stem = `line.split("/")[-1].split(".")[0]` (§4).
+- **Checked on synthetic DoTA-style stems** (1,037 clips, 300 source videos):
+  - the input order doesn't change the result
+  - no group is split across folds
+  - every clip is tested exactly once
+  - fold sizes come out 206–209
+- **Write the folds once:** `python kd/dota_stage2/stage2_dota.py --meta_root $DOTA_META_ROOT --write_folds kd_splits_dota/folds`. This writes `fold_{k}_train.txt` and `fold_{k}_test.txt` (stems, one per line) and prints the size and positive share of each fold. Commit the files and post their SHA-256.
+- **Afterwards:** every run regenerates the folds and **raises** if they differ from the committed files. Both students' staging and `stage2_dota.py --mode fold` read the same files, so the student folds and the VAGNet folds are identical by construction.
+
+### Staging (every mode, both students)
+
+`kd/dada/stage_dada.py` turns the mode's lists into the tree both students read:
+- `$STAGE/videos/{training,testing}/{positive,negative}/<id>.{avi,mp4}`
+- `$STAGE/feats/{training,testing}/{positive,negative}/<id>.npy`
+
+It already does the following:
+- finds a clip by id anywhere under a root, so DoTA's `training/` and `testing/` layout and DADA's flat layout are both handled
+- accepts `.avi`
+- checks 50 frames and (50, 768) per clip, and no id on both sides
+- links the files (or copies them with `--mode copy`)
+- `--flatten` builds the flat view for `cross_validate_dada.py`
+
+**New flags:**
+- `--test_video_root` and `--test_feat_root`: default to the training roots; `cross` mode sets them to the other dataset.
+- `--group11`: in kfold mode, asserts that no `stem[:11]` appears on both sides.
+
+| `MODE` | `--train_split` | `--test_split` | Roots |
+|---|---|---|---|
+| `official` | `splits_dota/train_split.txt` | `splits_dota/test_split.txt` | DoTA |
+| `kfold` | `$FOLDS_DIR/fold_{k}_train.txt` | `$FOLDS_DIR/fold_{k}_test.txt` | DoTA |
+| `dota_to_dada` | DoTA `split.txt` | DADA `split.txt` | train: DoTA, test: DADA |
+| `dada_to_dota` | (DADA plans) | DoTA `split.txt` | train: DADA, test: DoTA |
+
+After staging, both students read `--mp4_root $STAGE/videos --feat_root $STAGE/feats`, with `--split_mode grouped` and **no** `--pool_list` (staging already applied the list). The staged teacher is a tree, so the flat-teacher lookup isn't needed (it still works for `official` without staging). Point `DOTA_VIDEO_ROOT` at `dota_videos/` and `DADA_VIDEO_ROOT` at `dada_videos/`, never at the shared dataset root.
+
+**`cross` mode KD split:** the DoTA side (`dota_to_dada`) uses the grouped split of §5. The DADA side (`dada_to_dota`) follows the DADA plans; DADA ids don't have the 11-character YouTube prefix.
