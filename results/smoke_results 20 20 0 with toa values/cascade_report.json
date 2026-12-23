@@ -1,0 +1,66 @@
+{
+ "config": {
+  "H": 5.0,
+  "thr": 0.4,
+  "weight": "linear",
+  "w_max": 5.0,
+  "reg_loss": "huber",
+  "lam": 1.0,
+  "causal_mask": true,
+  "causal_norm": true,
+  "include_impact": true,
+  "epochs": [
+   20,
+   20,
+   0
+  ],
+  "smoke": false,
+  "timing": "hidden_toa (672 test positives)",
+  "test_clips": 1344,
+  "hazard_frames": 27520
+ },
+ "gate_clip_level (repo evaluation())": {
+  "AP": 70.94920447972257,
+  "mTTA": 3.6350041253863874,
+  "TTA_R80": 3.7072490706319705
+ },
+ "gate_frame_level": {
+  "thr": 0.4,
+  "frame_AP": 0.6365246737764094,
+  "frame_precision": 0.5403961600507762,
+  "frame_recall": 0.7425145348837209,
+  "frame_f1": 0.6255338037438966,
+  "neg_clip_false_alarm": 0.7291666666666666,
+  "pos_clip_detected": 0.9523809523809523,
+  "mean_alarm_lead_s": 5.24640625
+ },
+ "oracle_regression": {
+  "n": 27520,
+  "mae": 1.0891684293746948,
+  "rmse": 1.3121951818466187,
+  "r2": -0.1697603464126587,
+  "mae_0-1s": 0.6712900400161743,
+  "mae_1-2s": 0.7046641707420349,
+  "mae_2-5s": 1.2318936586380005
+ },
+ "end_to_end_gated": {
+  "n": 20434,
+  "mae": 1.107298493385315,
+  "rmse": 1.339475393295288,
+  "r2": -0.2090911865234375,
+  "mae_0-1s": 0.5866035223007202,
+  "mae_1-2s": 0.6747406721115112,
+  "mae_2-5s": 1.2952734231948853,
+  "hazard_frames": 27520,
+  "emitted_on_hazard": 20434,
+  "coverage": 0.7425145348837209,
+  "missed_hazard_frames": 7086,
+  "false_alarm_frames": 17379
+ },
+ "position_only_baseline": {
+  "n": 27520,
+  "mae": 0.8670058139534884,
+  "rmse": 0.9485300745498734,
+  "r2": 0.38877344089764165
+ }
+}

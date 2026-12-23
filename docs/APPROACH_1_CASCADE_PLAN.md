@@ -4,6 +4,11 @@ Implements proposal section **4.2.1**. Companion notebook: [notebooks/nexar_casc
 
 How to use this file: read Parts 1 to 3 to understand the idea, follow Part 4 step by step while running the notebook, and use Parts 5 to 7 as the risk list and the checklist.
 
+**Quick summary of what changed in the latest notebook**
+
+* **Real test timing.** Nexar stops every *test* accident clip 0.5, 1.0 or 1.5 seconds **before** the crash. Before, we wrongly assumed the crash was on the last frame. New section **3b** reads the folder `hidden_toa_test` (one small `.txt` file per clip, for example `0.5`) and fixes this, so the test answers are now correct.
+* **Safer notebook.** It no longer crashes if the Config cell was skipped (`OUT` folder is created when missing), and the notebook now clones **your** branch (`classification+regression-head`).
+
 ---
 
 ## Part 1. The idea in plain words
@@ -87,7 +92,8 @@ How the notebook reuses the backbone: `CascadeNet` subclasses `Img_Trans_Multi_G
 Each step says what to do, why, and how to know it worked. Section numbers refer to the notebook.
 
 ### Step 0. Get the notebook running on Kaggle (smoke run)
-* Push the branch, import the notebook, attach only the dataset `nexar-videomae2-finetuned-features`, enable GPU and Internet.
+* Push the branch (the notebook clones branch `classification+regression-head` from GitHub, so unpushed local changes are not seen), import the notebook, enable GPU and Internet.
+* Attach **two** datasets: `nexar-videomae2-finetuned-features` (the video features) and the dataset that contains the folder `hidden_toa_test` (the real test timing, used in Step 2b).
 * Leave `SMOKE = True`. Run top to bottom.
 * **Done when** every cell completes, the shape asserts in Section 4 pass, and a `cascade_report.json` exists. Numbers from a smoke run mean nothing.
 
@@ -101,6 +107,15 @@ Each step says what to do, why, and how to know it worked. Section numbers refer
 * **Why a validation split:** the repo trainer chooses its best epoch on the test split, so its numbers are optimistic. Here, epoch and threshold are chosen on validation; test is scored once.
 * **Source leakage:** Nexar training clips are one per source video, so a random split is safe. (The test clips share sources, up to 3 per source, but test is never used for tuning.)
 * **Done when** the overlap asserts pass and the printed gate-positive share is about 50 % of all frames at `H = 5` (all 50 frames of each accident clip, none of the non-accident clips). At `H = 2` it drops to about 10 %, and that imbalance is when `GATE_POS_WEIGHT` becomes useful.
+
+### Step 2b. Fix the test timing with the hidden offsets (Section 3b)
+Simple version: the test clips do **not** end at the crash. They end 0.5, 1.0 or 1.5 s earlier. The file `hidden_toa_test/00001.txt` says how much earlier (it contains `0.5`).
+
+* **What the cell does:** for each of the 672 test accident clips it moves the crash frame to just after the end of the clip: `crash frame = 49 + offset x 10`. So `0.5 s` gives frame 54, `1.0 s` gives 59, `1.5 s` gives 64.
+* **Effect:** the right answer for the last frame of such a clip is now `0.5 s` (or 1.0 / 1.5), not `0`. Training and validation are **not** changed, because those clips really do end at the crash.
+* **Switch:** `USE_HIDDEN_TOA = True` uses the real timing. `False` goes back to the old assumed timing (only for comparing).
+* **Done when** the cell prints `matched: 672`, `updated toa_frame on 672 test positives`, a sanity line such as `example 00001: toa_frame=54 offset=0.5s TTA at last frame=0.50s`, and the table `hidden_toa 672 / negative 672`.
+* Run this cell **before** the loader cell. The loaders read the crash frame when they are built.
 
 ### Step 3. Build the cascade model (Section 4)
 * `CascadeNet` returns the gate logits, the hazard probability and the TTA (or `NaN`) per frame, in three modes: `none` (gate only), `all` (regression on every frame), `gated` (regression only where `p >= thr`).
@@ -136,7 +151,9 @@ Report these together, with the config printed next to them:
 | Gate, frame level | precision / recall / F1 against the horizon gate target, false alarms, mean alarm lead time |
 | Oracle regression | MAE / RMSE / R2 on true hazard frames, plus MAE for 0 to 1 s, 1 to 2 s (and 2 to `H` s if `H > 2`) |
 | End-to-end gated | the same errors on emitted hazard frames, plus **coverage**, **missed hazard frames** and **false-alarm frames** |
-| Position-only reference | countdown from frame index alone (exactly 0 while the manifest assumes trim timing; only informative once real timing is in the manifest) |
+| Position-only reference | the countdown you would get from the frame number alone, assuming the crash is on the last frame. It is `0` on training and validation. On test (with the real offsets) it is **no longer 0**: it shows how wrong that simple assumption is, i.e. the 0.5 to 1.5 s offset. A trained model should beat it. |
+
+Also check that the printed config says `timing: hidden_toa (672 test positives)`. If it says `trim_convention (assumed)`, the test regression numbers are biased and should not be trusted.
 
 ### Step 8. Ablations (Section 11)
 Change one setting at a time with the same split: weighting (`none` / `linear`, `W_MAX`), Huber vs MSE, horizon (the default 5, then 1, 2, 3; rerun Approach 2 at the same value), joint fine-tuning, gate class weight, the causal fix, impact frame in or out.
@@ -146,21 +163,26 @@ Same split, horizon and features: (1) detection baseline = stage A alone; (2) Ap
 
 ## Part 5. Risks and open questions (read before believing any number)
 
-1. **Impact timing is assumed.** The manifest says impact = last frame (`toa_source = trim_convention`) for all 1420 positives. For the 672 **test** positives Nexar ends clips 0.5, 1.0 or 1.5 s *before* the collision (paper section 4.1; dataset card `time_to_accident`), so their true impact frame is 54, 59 or 64, outside the clip. Test regression errors on positives are biased by that offset, and the gate target on test is mislabelled for the last frames. For training positives the cut annotation (event vs alert time) is not documented in this repo. **Action:** get per-clip offsets from the Nexar dataset card (gated; accept the license) and add a `toa_source = csv` path to the manifest tool. Until then trust validation for regression quality and use test mainly for gate AP and false alarms.
+1. **Impact timing: fixed for test, still assumed for training.**
+   * **Test (fixed):** Nexar ends the 672 test accident clips 0.5, 1.0 or 1.5 s *before* the collision, so the true impact frame is 54, 59 or 64 (outside the clip). Section 3b now reads these offsets from `hidden_toa_test` and uses them (`toa_source = hidden_toa`). The offsets were checked on Kaggle: 672 files, 672 matched, values 0.5 / 1.0 / 1.5 only.
+   * **Training and validation (still assumed):** we still assume the crash is the last frame (`trim_convention`). The repo has no per-clip timing for training clips. If their real cut also differs, training labels are off by the same kind of offset. Ask the supervisors whether training clips also end before the crash.
+   * **Command-line users:** `tools/make_nexar_tta_manifest.py --hidden_toa_dir <folder>` does the same fix when building the manifest outside the notebook.
 2. **Causality** (Step 4). Unverified until the probe is run.
-3. **Shortcut risk** (Part 2, point 2). On training-style clips a frame-index-only model scores near-perfectly. The position-only reference is measured against the manifest, which assumes impact on the last frame everywhere, so it is exactly 0 on every split (confirmed on the Kaggle smoke run). It cannot expose the test offset until the manifest holds verified per-clip timing; treat it as a reminder, not a test.
+3. **Shortcut risk** (Part 2, point 2). On training-style clips a frame-index-only model scores near-perfectly. The position-only reference predicts the countdown from the frame number, assuming the crash is on the last frame. It is exactly 0 on training and validation. On test, now that the real offsets are loaded (Step 2b), it is no longer 0, and that gap is the 0.5 to 1.5 s offset. If your model's test error is not clearly better than this reference, it may only be reading the frame number, not the scene.
 4. **`evaluation()` fragility.** It returns AP above 1 when any score is exactly 0 (negatives then count as true positives) and can raise `IndexError` on a collapsed gate. I reproduced the first on synthetic data. The notebook floors scores at `1e-6` and catches the second, and prints NaN instead of crashing. The repo's `--tta` path already floors its score for the same reason.
 5. **Two training positives skipped** (`00336`, `00383`) by the extraction notebook, reason unrecorded. Ask the supervisors.
 6. **MSE or Huber?** The proposal text names MSE for Approach 1 and Huber for Approach 2. The notebook defaults to Huber for comparability and lets you switch (`REG_LOSS`).
 7. **Gate AP on positive clips with `H < 5`:** `evaluation()` treats *every* frame of a positive clip as positive, so an alarm 3 s before impact counts as a correct detection there, while the frame-level metrics count it as a false alarm. Both are reported on purpose; say which one you mean.
-8. **What has and has not been run.** The notebook's code cells were executed end to end, in order, on **synthetic** Nexar-style features (200 clips with a learnable ramp, CPU torch 2.15, `H = 5` and `H = 2`, all three stages, test report written). That verified the plumbing: shapes, `None` handling, the gated path equal to the offline rebuild, loss masking, no non-finite losses, threshold sweep, saving. It says **nothing** about real accuracy: on this synthetic data the `H = 2` run reached gate F1 0.97 and MAE 0.09, and the `H = 5` run overfit stage A within a few epochs. Not yet done: the Kaggle clone, the real Nexar features (none are in this checkout), Step 2 on real data, and any real-data number. The only cells that were swapped out for the local run are the clone and pip cell.
+8. **Kaggle run so far (real data).** These parts have been run on Kaggle with the real features: clone, label checks (24 tests pass), data split (train 1349, validation 149, test 1344 clips), the hidden-timing cell (672 of 672 matched), model shape checks and the causality probe. The probe with `CAUSAL_MASK = True` and `CAUSAL_NORM = True` gave a change of about `6e-8` (no leak). Mask only, with the old normalisation, still leaked (about `9e-3` gate, `1e-3` TTA), which shows why `CAUSAL_NORM` is needed. Stage A (gate) trained for 20 epochs with a noisy validation score (frame AP between about 0.78 and 0.87) and began to overfit after about epoch 14, so 10 to 15 gate epochs is enough. Stage B, the threshold and the test report depend on the run you do next.
+9. **What had and had not been run before that (synthetic check).** The notebook's code cells were executed end to end, in order, on **synthetic** Nexar-style features (200 clips with a learnable ramp, CPU torch 2.15, `H = 5` and `H = 2`, all three stages, test report written). That verified the plumbing: shapes, `None` handling, the gated path equal to the offline rebuild, loss masking, no non-finite losses, threshold sweep, saving. It says **nothing** about real accuracy: on this synthetic data the `H = 2` run reached gate F1 0.97 and MAE 0.09, and the `H = 5` run overfit stage A within a few epochs. Not yet done: the Kaggle clone, the real Nexar features (none are in this checkout), Step 2 on real data, and any real-data number. The only cells that were swapped out for the local run are the clone and pip cell.
 
 ## Part 6. File and ownership map
 
 | Area | File | Status |
 |---|---|---|
 | Cascade model, gate/mask labels, losses, staged training, gated inference, metrics | [notebooks/nexar_cascade_approach1_kaggle.ipynb](../notebooks/nexar_cascade_approach1_kaggle.ipynb) | New |
-| Label math, manifest | [tta_labels.py](../tta_labels.py), [tools/make_nexar_tta_manifest.py](../tools/make_nexar_tta_manifest.py) | Reused, unchanged |
+| Label math | [tta_labels.py](../tta_labels.py) | Reused, unchanged |
+| Manifest builder (now has `--hidden_toa_dir` to read the real test timing) | [tools/make_nexar_tta_manifest.py](../tools/make_nexar_tta_manifest.py) | Reused, small addition |
 | VAGNet backbone | [models/transnet_model.py](../models/transnet_model.py) | Reused, unchanged |
 | AP / mTTA | [eval_utils.py](../eval_utils.py) | Reused, unchanged |
 | Controls (baseline, Approach 2) | [train_nexar.py](../train_nexar.py), [notebooks/nexar_tta_train_kaggle.ipynb](../notebooks/nexar_tta_train_kaggle.ipynb) | Unchanged |
@@ -178,5 +200,6 @@ Later, once the experiment is valid: move `CascadeNet`, `gate_targets` and the m
 - [ ] Stage B regression trained on ground-truth hazard frames only.
 - [ ] Threshold chosen on validation, frozen, gated path matches offline rebuild.
 - [ ] Test report saved: gate, oracle, end-to-end (with coverage and misses), position-only reference.
-- [ ] Per-clip impact timing verified, or the report states clearly that it is assumed.
+- [x] Test timing taken from `hidden_toa_test` (672 of 672 matched); [ ] the report shows `timing: hidden_toa`.
+- [ ] Training and validation timing still assumed (last frame): confirm with the supervisors or state it clearly in the report.
 - [ ] Approach 1, Approach 2 and the classifier baseline compared on the same protocol.
