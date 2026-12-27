@@ -24,7 +24,7 @@ import torch
 from torch.utils.data import DataLoader
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from data import NexarKDClips, load_pairs, read_split  # noqa: E402
+from data import NexarKDClips, cls_of, load_pairs, read_split, read_toa  # noqa: E402
 from losses import TeacherStats, frame_metrics, kd_loss  # noqa: E402
 from model import VARIANTS, MoViNetStudent  # noqa: E402
 
@@ -62,6 +62,11 @@ def get_args(argv=None):
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--resume", default="", help="path to last.pt")
+    ap.add_argument("--init_from", default="",
+                    help="checkpoint whose weights start training (transfer ablation); teacher stats are not "
+                         "taken from it. Ignored when --resume loads a checkpoint")
+    ap.add_argument("--toa_dir", default="",
+                    help="DoTA toas/ folder: also log KD-val cosine of positive clips before / from the accident frame")
     ap.add_argument("--log_every", type=int, default=20)
     return ap.parse_args(argv)
 
@@ -89,12 +94,36 @@ def make_lr_lambda(base_lr, min_lr, start_step, warmup_steps, total_steps):
     return f
 
 
+TOA_COLS = ["val_cos_pos_pre", "val_cos_pos_post", "n_pos_toa"]
+
+
+def load_toas(toa_dir, rels):
+    """{rel: accident frame} for the positive clips among rels (contract §6). Warns about missing files."""
+    if not toa_dir:
+        return {}
+    out, missing = {}, []
+    for r in rels:
+        if cls_of(r) != "positive":
+            continue
+        t = read_toa(toa_dir, os.path.basename(r))
+        if t is None:
+            missing.append(r)
+        else:
+            out[r] = t
+    print(f"toa: {len(out)} positive KD-val clips with an accident frame"
+          + (f", {len(missing)} without (skipped), e.g. {missing[:3]}" if missing else ""))
+    return out
+
+
 @torch.no_grad()
-def evaluate(model, loader, device, amp, mean, std):
+def evaluate(model, loader, device, amp, mean, std, toas=None):
+    """KD-val metrics. With toas ({rel: accident frame}) also the mean cosine of positive clips over frames
+    t < toa (pre) and t >= toa (post), averaged per clip; a clip with no frame on one side is left out there."""
     model.eval()
     n, cos_sum, mse_raw_sum, mse_norm_sum = 0, 0.0, 0.0, 0.0
     cos_frame = None
-    for frames, target, _ in loader:
+    pre, post = [], []
+    for frames, target, rels in loader:
         frames, target = frames.to(device, non_blocking=True), target.to(device, non_blocking=True)
         with torch.autocast("cuda", dtype=torch.float16, enabled=amp):
             s = model(frames)
@@ -106,8 +135,44 @@ def evaluate(model, loader, device, amp, mean, std):
         mse_norm_sum += mse_norm.mean(1).sum().item()
         cf = cos.sum(0).double().cpu()
         cos_frame = cf if cos_frame is None else cos_frame + cf
-    return {"val_cos": cos_sum / n, "val_mse_raw": mse_raw_sum / n, "val_mse_norm": mse_norm_sum / n,
-            "cos_by_frame": (cos_frame / n).tolist()}
+        if toas:
+            c = cos.float().cpu().numpy()
+            for i, r in enumerate(rels):
+                t = toas.get(r)
+                if t is None:
+                    continue
+                t = min(max(int(t), 0), c.shape[1])
+                if t > 0:
+                    pre.append(float(c[i, :t].mean()))
+                if t < c.shape[1]:
+                    post.append(float(c[i, t:].mean()))
+    out = {"val_cos": cos_sum / n, "val_mse_raw": mse_raw_sum / n, "val_mse_norm": mse_norm_sum / n,
+           "cos_by_frame": (cos_frame / n).tolist()}
+    if toas:
+        out["val_cos_pos_pre"] = float(np.mean(pre)) if pre else float("nan")
+        out["val_cos_pos_post"] = float(np.mean(post)) if post else float("nan")
+        out["n_pos_toa"] = len(toas)
+    return out
+
+
+def init_weights_from(model, path):
+    """Copy a checkpoint's weights into model, keeping model's own teacher statistics (feat_mean/feat_std)."""
+    ck = torch.load(path, map_location="cpu", weights_only=False)
+    sd = ck.get("model", ck)
+    cfg = ck.get("model_config") if isinstance(ck, dict) else None
+    if cfg and cfg != model.config():
+        print(f"WARNING --init_from: checkpoint config {cfg} differs from this run's {model.config()}")
+    own = model.state_dict()
+    keep = {"feat_mean", "feat_std"}
+    sd = {k: v for k, v in sd.items() if k not in keep}
+    bad = [k for k, v in sd.items() if k in own and own[k].shape != v.shape]
+    if bad:
+        raise RuntimeError(f"--init_from {path}: shape mismatch for {bad[:5]} (different variant / hidden?)")
+    missing, unexpected = model.load_state_dict(sd, strict=False)
+    missing = [k for k in missing if k not in keep]
+    if missing or unexpected:
+        raise RuntimeError(f"--init_from {path}: missing {missing[:5]}, unexpected {unexpected[:5]}")
+    print(f"initialised from {path} (epoch {ck.get('epoch', '?')}); teacher stats kept from --stats")
 
 
 def save_ckpt(path, model, args, epoch, val, extra=None):
@@ -202,7 +267,14 @@ def main(argv=None):
     scaler = torch.cuda.amp.GradScaler(enabled=amp)
 
     start_epoch, best_cos = 0, -1.0
-    if args.resume and os.path.exists(args.resume):
+    resuming = bool(args.resume) and os.path.exists(args.resume)
+    if args.init_from and not resuming:
+        init_weights_from(model, args.init_from)
+    elif args.init_from:
+        print(f"--init_from ignored: resuming from {args.resume}")
+    toas = load_toas(args.toa_dir, va)
+    toa_cols = TOA_COLS if args.toa_dir else []
+    if resuming:
         ck = torch.load(args.resume, map_location="cpu", weights_only=False)
         model.load_state_dict(ck["model"])
         opt.load_state_dict(ck["opt"])
@@ -216,9 +288,15 @@ def main(argv=None):
     if start_epoch == 0:
         with open(mpath, "w", newline="") as f:
             csv.writer(f).writerow(["epoch", "phase", "train_loss", "train_cos", "train_mse_norm", "val_cos",
-                                    "val_mse_norm", "val_mse_raw", "lr_backbone", "lr_head", "sec"])
+                                    "val_mse_norm", "val_mse_raw", "lr_backbone", "lr_head", "sec"] + toa_cols)
         with open(cpath, "w", newline="") as f:
             csv.writer(f).writerow(["epoch"] + [f"f{i}" for i in range(50)])
+    elif os.path.exists(mpath):
+        with open(mpath, newline="") as f:
+            header = next(csv.reader(f), [])
+        if (TOA_COLS[0] in header) != bool(toa_cols):
+            raise RuntimeError(f"{mpath} was started {'with' if TOA_COLS[0] in header else 'without'} --toa_dir: "
+                               f"resume with the same setting")
 
     # ---------------------------------------------------------------- loop
     for epoch in range(start_epoch, args.epochs):
@@ -253,17 +331,20 @@ def main(argv=None):
                 print(f"  ep {epoch} it {it + 1}/{len(dl_tr)}  loss {d['loss']:.4f}  cos {d['cos']:.4f}  "
                       f"{(time.time() - t0) / (it + 1):.2f}s/it", flush=True)
         tr_m = {k: v / max(1, nb) for k, v in agg.items()}
-        val = evaluate(model, dl_va, device, amp, mean, std)
+        val = evaluate(model, dl_va, device, amp, mean, std, toas=toas)
         sec = time.time() - t0
         lrs = [g["lr"] for g in opt.param_groups]
         print(f"epoch {epoch} [{'frozen' if frozen else 'full'}]  train loss {tr_m['loss']:.4f} cos {tr_m['cos']:.4f} | "
               f"val cos {val['val_cos']:.4f} mse_norm {val['val_mse_norm']:.4f} | lr {lrs[0]:.2e}/{lrs[1]:.2e} | {sec:.0f}s"
               + (f" | gpu mem {torch.cuda.max_memory_allocated() / 2**30:.1f} GB" if device.type == "cuda" else ""),
               flush=True)
+        if toa_cols:
+            print(f"  positive KD-val clips: cos before accident {val['val_cos_pos_pre']:.4f}  "
+                  f"from accident {val['val_cos_pos_post']:.4f}  (n {val['n_pos_toa']})", flush=True)
         with open(mpath, "a", newline="") as f:
             csv.writer(f).writerow([epoch, "frozen" if frozen else "full", tr_m["loss"], tr_m["cos"],
                                     tr_m["mse_norm"], val["val_cos"], val["val_mse_norm"], val["val_mse_raw"],
-                                    lrs[0], lrs[1], round(sec)])
+                                    lrs[0], lrs[1], round(sec)] + [val[c] for c in toa_cols])
         with open(cpath, "a", newline="") as f:
             csv.writer(f).writerow([epoch] + [round(v, 5) for v in val["cos_by_frame"]])
 
