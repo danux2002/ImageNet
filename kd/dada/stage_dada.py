@@ -20,9 +20,17 @@ split files abort the run.
 
 Idempotent: re-running checks an existing tree (same link target / same size) instead of rebuilding it.
 
+Also used for DoTA (docs/kd/dota/KD_SHARED_CONTRACT_DOTA.md §12): split lines may be bare stems (the grouped
+fold files), --test_video_root/--test_feat_root take the testing ids from another dataset (cross mode), and
+--group11 checks that no DoTA source video (id[:11]) is on both sides (kfold mode). --group_rule dada does the same
+check for DADA's kfold with the cross_validate_dada.py group ('<prefix>-video'; docs/kd/dada/PLAN_KD_MOVINET_DADA.md).
+
 Usage
     python kd/dada/stage_dada.py --video_root $VIDEO_ROOT --feat_root $FEAT_ROOT \
         --train_split $TRAIN_SPLIT --test_split $TEST_SPLIT --out $STAGE --mode symlink
+    python kd/dada/stage_dada.py --video_root $DOTA_VIDEO_ROOT --feat_root $DOTA_TEACHER_ROOT \
+        --test_video_root $DADA_VIDEO_ROOT --test_feat_root $DADA_TEACHER_ROOT \
+        --train_split <dota>/split.txt --test_split <dada>/split.txt --out $STAGE      # cross: dota_to_dada
     python kd/dada/stage_dada.py --flatten $EXPORT [--out $EXPORT_flat]   # flat <cls>/<id>.npy view
 """
 import argparse
@@ -126,6 +134,37 @@ def video_info(path):
     return n, fps
 
 
+def check_group11(train_ids, test_ids):
+    """DoTA kfold (contract §12): no source video (the 11-character YouTube id, stem[:11]) on both sides."""
+    bad = [c for c in train_ids + test_ids if len(c) < 12 or c[11] != "_"]
+    if bad:
+        raise SystemExit(f"ERROR --group11: {len(bad)} ids without an 11-character YouTube id + '_', e.g. {bad[:5]}")
+    both = sorted({c[:11] for c in train_ids} & {c[:11] for c in test_ids})
+    if both:
+        raise SystemExit(f"ERROR --group11: {len(both)} source videos on both sides, e.g. {both[:5]}")
+    print(f"source videos: {len({c[:11] for c in train_ids})} training, {len({c[:11] for c in test_ids})} testing, "
+          f"0 on both sides")
+
+
+def dada_group(cid):
+    """DADA source video, the group of cross_validate_dada.py: '1-001-video-neg-1' -> '1-001-video'."""
+    return cid.split("-video")[0] + "-video"
+
+
+def check_group_rule(train_ids, test_ids, rule):
+    """kfold: no source video on both sides. rule 'dota' = --group11; 'dada' = '<prefix>-video'."""
+    if rule == "dota":
+        return check_group11(train_ids, test_ids)
+    bad = [c for c in train_ids + test_ids if "-video" not in c]
+    if bad:
+        raise SystemExit(f"ERROR --group_rule dada: {len(bad)} ids without '-video', e.g. {bad[:5]}")
+    tr, te = {dada_group(c) for c in train_ids}, {dada_group(c) for c in test_ids}
+    both = sorted(tr & te)
+    if both:
+        raise SystemExit(f"ERROR --group_rule dada: {len(both)} source videos on both sides, e.g. {both[:5]}")
+    print(f"source videos (dada rule): {len(tr)} training, {len(te)} testing, 0 on both sides")
+
+
 def stage(a):
     out = Path(a.out)
     splits = {}
@@ -138,13 +177,23 @@ def stage(a):
     if overlap:
         raise SystemExit(f"ERROR: {len(overlap)} ids are in both split files, e.g. {overlap[:5]}")
     print("train/test overlap: 0")
+    if a.group11 or a.group_rule:
+        check_group_rule(splits["training"], splits["testing"], a.group_rule or "dota")
 
-    vid_idx, vid_any = index_files(a.video_root, VIDEO_EXTS)
-    npy_idx, npy_any = index_files(a.feat_root, (".npy",))
-    print(f"indexed {len(vid_idx)} videos under {a.video_root} and {len(npy_idx)} features under {a.feat_root}")
+    roots = {"training": (a.video_root, a.feat_root),
+             "testing": (a.test_video_root or a.video_root, a.test_feat_root or a.feat_root)}
+    indexes = {}
+    for split, (vroot, froot) in roots.items():
+        key = (os.path.abspath(vroot), os.path.abspath(froot))
+        if key not in indexes:
+            vi, fi = index_files(vroot, VIDEO_EXTS), index_files(froot, (".npy",))
+            print(f"indexed {len(vi[0])} videos under {vroot} and {len(fi[0])} features under {froot}")
+            indexes[key] = (vi, fi)
+        roots[split] = indexes[key]
 
     rows, counts = [], {}
     for split, ids in splits.items():
+        (vid_idx, vid_any), (npy_idx, npy_any) = roots[split]
         for cid in ids:
             cls = cls_of(cid)
             v, vnote = find(vid_idx, vid_any, cid, cls)
@@ -223,6 +272,15 @@ def main(argv=None):
     p.add_argument("--feat_root", help="teacher features with positive/ negative/")
     p.add_argument("--train_split", help="splits_dota/train_split.txt")
     p.add_argument("--test_split", help="splits_dota/test_split.txt")
+    p.add_argument("--test_video_root", default="",
+                   help="videos of the testing ids (default --video_root; cross mode: the other dataset)")
+    p.add_argument("--test_feat_root", default="",
+                   help="teacher features of the testing ids (default --feat_root; cross mode: the other dataset)")
+    p.add_argument("--group11", action="store_true",
+                   help="DoTA kfold: abort if a source video (id[:11]) is on both sides (= --group_rule dota)")
+    p.add_argument("--group_rule", default="", choices=["", "dota", "dada"],
+                   help="kfold: abort if a source video is on both sides; dota = id[:11], "
+                        "dada = '<prefix>-video' (cross_validate_dada.py)")
     p.add_argument("--out", default="", help="staged tree (or, with --flatten, the flat view; default <export>_flat)")
     p.add_argument("--mode", default="symlink", choices=["symlink", "copy"])
     p.add_argument("--no_frame_check", action="store_true", help="skip reading the video frame counts")

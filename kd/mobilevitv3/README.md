@@ -91,3 +91,19 @@ All scripts run from the repo root, e.g. `python kd/mobilevitv3/train.py ...` (t
 6. Paste the printed row into `RESULTS.md` together with `cos_by_frame.png` and `training_curves.png`.
 
 If you hit CUDA OOM once the backbone is unfrozen: set `GRAD_CKPT = 1`, or set `BATCH, ACCUM = 1, 8`. (v2 keeps a few extra activations for the shift, roughly 0.3 GB at batch 2.)
+
+## 5. DoTA and DADA: evaluation modes (contract `docs/kd/dota/KD_SHARED_CONTRACT_DOTA.md` §12, `docs/kd/dada/PLAN_KD_MOBILEVITV3_DADA.md` 1b)
+
+VAGNet is evaluated with 5-fold cross-validation, so a student distilled on `train_split.txt` would have seen clips that land in a CV test fold. Each KD notebook run therefore uses one `MODE`:
+
+| `MODE` | student trained on | Stage-1 test | Stage 2 (`notebooks/kd_mobilevitv3_stage2_modes_kaggle.ipynb`) |
+|---|---|---|---|
+| `official` | `train_split.txt` | `test_split.txt` | `RUN = "<ds>_official"`: train_split → test_split |
+| `kfold` (`FOLD` 1..5) | grouped fold-k train clips | fold-k test clips | `RUN = "<ds>_kfold"`, then `--aggregate` |
+| `cross` | all of this dataset | all of the other dataset | `RUN = "dota_to_dada"` / `"dada_to_dota"` |
+
+Notebooks: `notebooks/kd_dota_mobilevitv3_kaggle.ipynb` (DoTA), `notebooks/kd_mobilevitv3_dada_kaggle.ipynb` (DADA), both built from one template. Each run: folds → staging (`kd/dada/stage_dada.py`) → KD split (DoTA grouped by YouTube id, DADA `--split_mode class_pn` = MoViNet's order) → tests → training → export → Stage-1 test (`kd/movinet/stage1_test_metrics_cell.py`, shared with MoViNet) → Stage-2 input check → no-KD control (`make_nokd_ckpt.py` + `export.py`) → publish → report row.
+
+Shared files copied byte-identical from `gayashan/kd-dada-movinet`: `kd/dada/stage_dada.py`, `kd/dota_stage2/folds.py`, `kd/dota_stage2/stage2_dota.py`, `kd/movinet/stage1_test_metrics_cell.py`. Folds (`kd_splits_{dota,dada}/folds/`) and KD splits (`kd_splits_{dota,dada}[_<RUN_TAG>]/`) are written by whoever runs first and must be committed; the other side's runs check against them.
+
+`notebooks/kd_d{o,a}ta_stage2_vagnet_kaggle.ipynb` (the simple `cross_validate_*.py` cells) remain as the paper-style reference; for a student trained on `train_split.txt` their numbers are optimistic.

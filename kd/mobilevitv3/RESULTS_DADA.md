@@ -36,3 +36,40 @@ Cosine by frame (testing all): f0 __ | f1-4 __ | f5-14 __ | f15-29 __ | f30-49 _
 ## Plots
 - `run_S_v2/training_curves.png`, `run_S_v2/cos_by_frame.png`
 - `stage1_test_cos_by_frame.png` (kd_val vs test)
+
+## Results per evaluation mode (contract §12 / DADA plan 1b)
+
+One row group per `RUN_TAG`, each with the teacher, the distilled student (KD) and the no-KD control, all through the same Stage 2.
+KD notebook section 16 prints the KD row; `kd_mobilevitv3_stage2_modes_kaggle.ipynb` gives the Stage-2 columns.
+KD effect = KD − no-KD; share of the gap closed = (KD − no-KD) / (teacher − no-KD).
+
+| RUN_TAG | Row | KD-val cos ↑ | KD-val MSE (norm) ↓ | Test cos ↑ (all / pos / neg) | Test MSE (norm) ↓ | AP best ↑ | mTTA at best ↑ | AP mean over epochs ↑ |
+|---|---|---|---|---|---|---|---|---|
+| official | teacher (VideoMAE-V2) | | | | | | | |
+| official | MobileViTv3-S KD | | | | | | | |
+| official | MobileViTv3-S no-KD | | | | | | | |
+| fold1 | teacher (VideoMAE-V2) | | | | | | | |
+| fold1 | MobileViTv3-S KD | | | | | | | |
+| fold1 | MobileViTv3-S no-KD | | | | | | | |
+| fold2 | teacher (VideoMAE-V2) | | | | | | | |
+| fold2 | MobileViTv3-S KD | | | | | | | |
+| fold2 | MobileViTv3-S no-KD | | | | | | | |
+| fold3 | teacher (VideoMAE-V2) | | | | | | | |
+| fold3 | MobileViTv3-S KD | | | | | | | |
+| fold3 | MobileViTv3-S no-KD | | | | | | | |
+| fold4 | teacher (VideoMAE-V2) | | | | | | | |
+| fold4 | MobileViTv3-S KD | | | | | | | |
+| fold4 | MobileViTv3-S no-KD | | | | | | | |
+| fold5 | teacher (VideoMAE-V2) | | | | | | | |
+| fold5 | MobileViTv3-S KD | | | | | | | |
+| fold5 | MobileViTv3-S no-KD | | | | | | | |
+| kfold mean ± std | teacher (VideoMAE-V2) | | | | | | | |
+| kfold mean ± std | MobileViTv3-S KD | | | | | | | |
+| kfold mean ± std | MobileViTv3-S no-KD | | | | | | | |
+| dada_to_dota | teacher (VideoMAE-V2) | | | | | | | |
+| dada_to_dota | MobileViTv3-S KD | | | | | | | |
+| dada_to_dota | MobileViTv3-S no-KD | | | | | | | |
+
+`dada_to_dota`: Stage-1 "test" = all DOTA clips (domain transfer). Stage 2 = the DoTA grouped folds (`kd_splits_dota/folds`); teacher = the DoTA kfold teacher runs.
+
+The `official` rows of the table above (older single-run layout) are the same numbers as the `official` row group here.
