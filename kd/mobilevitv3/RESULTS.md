@@ -75,6 +75,9 @@ VAGNet classification (original `train_nexar.py`, student features, 20 epochs, s
 |---|---|---|---|
 | MobileViTv3-S (v2) | 79.43 (epoch 9) | 4.33 | 77.52 |
 | MoViNet-A0 | 79.11 (epoch 4) | 4.49 | 77.14 |
+| MobileViTv3-S (v2) no-KD | | | |
+
+No-KD row: same student, ImageNet backbone, seeded random head, no distillation ([nokd_mobilevitv3_kaggle.ipynb](../../notebooks/nokd_mobilevitv3_kaggle.ipynb) with `DATASET = "nexar"`, then [nexar_stage2_vagnet_nokd_kaggle.ipynb](../../notebooks/nexar_stage2_vagnet_nokd_kaggle.ipynb)). Its Stage-1 test cosine goes in a "no-KD" line of the Stage-1 table above. KD effect = KD − no-KD; share of the gap closed = (KD − no-KD) / (teacher − no-KD).
 
 For reference the paper reports 81.25 / 4.69 s for the VideoMAE-V2 teacher. AP moves by about ±1.1 from epoch to epoch in both runs, so the 0.32 difference between the students is not meaningful. This is the classification run, not the TTA regression, so the AP / mTTA columns of the main table at the top stay blank.
 
