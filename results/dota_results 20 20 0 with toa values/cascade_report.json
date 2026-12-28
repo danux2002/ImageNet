@@ -1,0 +1,72 @@
+{
+ "config": {
+  "H": 5.0,
+  "thr": 0.9,
+  "weight": "linear",
+  "w_max": 5.0,
+  "reg_loss": "huber",
+  "lam": 1.0,
+  "causal_mask": true,
+  "causal_norm": true,
+  "include_impact": true,
+  "epochs": [
+   20,
+   20,
+   0
+  ],
+  "smoke": false,
+  "timing": "toas files (real crash frame, 745 accident clips)",
+  "test_clips": 298,
+  "hazard_frames": 5138
+ },
+ "gate_clip_level (repo evaluation())": {
+  "AP": 81.97194534723657,
+  "mTTA": 4.499866575435844,
+  "TTA_R80": 4.481372972053864
+ },
+ "gate_frame_level": {
+  "thr": 0.9,
+  "frame_AP": 0.7944160291970145,
+  "frame_precision": 0.7763184481713478,
+  "frame_recall": 0.7477617750097314,
+  "frame_f1": 0.7617725785664717,
+  "neg_clip_false_alarm": 0.33557046979865773,
+  "pos_clip_detected": 0.8859060402684564,
+  "mean_alarm_lead_s": 3.23030303030303
+ },
+ "oracle_regression": {
+  "n": 5138,
+  "mae": 0.7594714164733887,
+  "rmse": 0.91535884141922,
+  "r2": 0.34847521781921387,
+  "mae_0-1s": 0.7917774319648743,
+  "mae_1-2s": 0.4669649600982666,
+  "mae_2-5s": 0.9257676005363464
+ },
+ "end_to_end_gated": {
+  "n": 3842,
+  "mae": 0.7273269891738892,
+  "rmse": 0.8758318424224854,
+  "r2": 0.37030643224716187,
+  "mae_0-1s": 0.7716407775878906,
+  "mae_1-2s": 0.4738265573978424,
+  "mae_2-5s": 0.866700291633606,
+  "hazard_frames": 5138,
+  "emitted_on_hazard": 3842,
+  "coverage": 0.7477617750097314,
+  "missed_hazard_frames": 1296,
+  "false_alarm_frames": 1107
+ },
+ "position_only_baseline": {
+  "n": 5138,
+  "mae": 1.3258466328113239,
+  "rmse": 1.4901062057103012,
+  "r2": -0.7265636025348345
+ },
+ "mean_toa_baseline": {
+  "n": 5138,
+  "mae": 0.6104525508832913,
+  "rmse": 0.7208228554318747,
+  "r2": 0.5959777976416023
+ }
+}
