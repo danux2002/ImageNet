@@ -23,6 +23,7 @@ import argparse
 
 import time
 from eval_utils import evaluation
+from strip_crop import split_train_val
 
 torch.manual_seed(0)  # 3407
 
@@ -57,9 +58,23 @@ parser.add_argument("--weight_mode", type=str, default="linear", choices=["linea
 parser.add_argument("--w_max", type=float, default=5.0, help="loss weight at impact")
 parser.add_argument("--huber_delta", type=float, default=1.0, help="Huber loss delta (seconds)")
 parser.add_argument("--causal_mask", type=int, default=0, help="1 = explicit causal mask in the TTA model")
+
+# --- Training clips with varying end points (strip_crop.py). Off without --strip_info.
+parser.add_argument("--strip_info", type=str, default="", help="strip_info.csv of the 65-frame training strips")
+parser.add_argument("--train_end_offset", type=str, default="mix", choices=["zero", "mix"],
+                    help="with --strip_info: zero = every clip ends at the crash, mix = some end up to 1.5 s before")
+parser.add_argument("--crash_end_prob", type=float, default=0.5, help="with mix: share of clips that end at the crash")
+parser.add_argument("--val_frac", type=float, default=0.0,
+                    help="with --strip_info: share of training videos held out; the epoch with the lowest "
+                         "validation MAE is saved as best_val")
+parser.add_argument("--split_seed", type=int, default=0, help="seed of the train/validation split")
 parser.add_argument("--ckpt_dir", type=str, default="model_checkpoints/dota", help="where checkpoints are written")
 
 opt = parser.parse_args()
+if opt.strip_info and not opt.tta:
+    parser.error("--strip_info needs --tta 1")
+if opt.val_frac and not opt.strip_info:
+    parser.error("--val_frac needs --strip_info")
 print(opt)
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -69,6 +84,7 @@ cls_criterion = nn.CrossEntropyLoss().to(device)
 
 best_ap = -1
 best_ap_mtta = -1
+best_val_mae = float("inf")
 n_frames = 50
 
 ## Loss Taken from UString and Modified 
@@ -161,12 +177,31 @@ def tta_regression_metrics(pred, target, labels):
     return out
 
 
-def test_model(epoch, model, test_dataloader):
+def validate(model, val_dataloader):
+    """Validation MAE in seconds. The TTA model reads only the image features and the frame graph."""
+    model.eval()
+    preds, targets, labels = [], [], []
+    with torch.no_grad():
+        for batch in val_dataloader:
+            y_true, img_feat, video_adj_list, tta = batch[2], batch[3], batch[4], batch[11]
+            pred, _ = model(None, None, img_feat.reshape(-1, img_feat.shape[2]).to(device),
+                            video_adj_list.reshape(-1, video_adj_list.shape[2]).to(device))
+            preds.append(pred.cpu().numpy())
+            targets.append(tta.reshape(-1).numpy())
+            labels.append(int(y_true.max()))
+    model.train()
+    reg = tta_regression_metrics(np.stack(preds), np.stack(targets), np.array(labels))
+    print("Validation: " + " | ".join(f"{k} {v:.3f}" for k, v in reg.items()))
+    return reg["mae"]
+
+
+def test_model(epoch, model, test_dataloader, best_val=False):
     """ Function to evaluate the model on the test data
     Inputs:
     epoch: training epoch number (0 if it is only testing)
     model: trained model
     test_dataloader: Dataloader for the testset
+    best_val: also save the model and its test predictions as best_val
     """
 
     global best_ap, best_ap_mtta
@@ -267,6 +302,13 @@ def test_model(epoch, model, test_dataloader):
 
         exit(0)
 
+    if best_val:
+        os.makedirs(opt.ckpt_dir, exist_ok=True)
+        torch.save(model.state_dict(), f"{opt.ckpt_dir}/best_val.pth")
+        np.savez_compressed("best_val_predictions.npz", epoch=epoch,
+                            file_names=file_names_array, probs=probs_array, **extra_arrays)
+        print(f"Saved the best validation model (epoch {epoch}) - {opt.ckpt_dir}/best_val.pth")
+
     # # Saving checkpoint
     if avg_prec > best_ap:
         best_ap = avg_prec
@@ -299,11 +341,22 @@ def test_model(epoch, model, test_dataloader):
 
 
 def main():
+    global best_val_mae
     # Per-frame TTA targets/weights come from the manifest; without --tta 1 they stay zeros.
     tta_kwargs = {}
     if opt.tta:
         tta_kwargs = dict(manifest_path=opt.manifest_path, horizon=opt.horizon, fps=float(opt.fps),
                           censor=bool(opt.censor), weight_mode=opt.weight_mode, w_max=opt.w_max)
+
+    # Optional: training clips cut from strips, and held-out validation videos
+    strip_kwargs, val_lines = {}, []
+    if opt.strip_info:
+        with open(os.path.join(opt.split_path, "train_split.txt")) as f:
+            lines = [l for l in f.read().splitlines() if l]
+        train_lines, val_lines = split_train_val(
+            lines, lambda l: "neg" not in os.path.basename(l), opt.val_frac, opt.split_seed)
+        strip_kwargs = dict(strip_info=opt.strip_info, end_offset=opt.train_end_offset,
+                            crash_end_prob=opt.crash_end_prob, clip_list=train_lines)
 
     # Define training set
     train_dataset = Dataset(
@@ -315,8 +368,25 @@ def main():
         objmap_file=opt.obj_mapping_file,
         training=True,
         **tta_kwargs,
+        **strip_kwargs,
     )
     train_dataloader = DataLoader(train_dataset, batch_size=opt.video_batch_size, shuffle=True, num_workers=8)
+
+    val_dataloader = None
+    if val_lines:
+        # validation clips end 0.5 / 1.0 / 1.5 s before the crash, like the test clips
+        val_dataset = Dataset(
+            img_dataset_path=opt.img_dataset_path,
+            dataset_path=opt.dataset_path,
+            split_path=opt.split_path,
+            ref_interval=opt.ref_interval,
+            objmap_file=opt.obj_mapping_file,
+            training=True,
+            **tta_kwargs,
+            **dict(strip_kwargs, clip_list=val_lines, end_offset="testlike", offset_seed=opt.split_seed),
+        )
+        val_dataloader = DataLoader(val_dataset, batch_size=1, shuffle=False, num_workers=8)
+        print(f"training clips: {len(train_dataset)} | validation clips: {len(val_dataset)}")
 
     # Define test set
     test_dataset = Dataset(
@@ -458,8 +528,15 @@ def main():
         # Print the avergae precision
         _, ttc, _ = evaluation(all_probs_vid2.numpy(), all_y_vid.numpy(), all_toa, opt.fps)
 
+        # Choosing the best epoch on the validation videos
+        is_best_val = False
+        if val_dataloader is not None:
+            val_mae = validate(model, val_dataloader)
+            is_best_val = val_mae < best_val_mae
+            best_val_mae = min(best_val_mae, val_mae)
+
         # Testing the model
-        test_model(epoch, model, test_dataloader)
+        test_model(epoch, model, test_dataloader, best_val=is_best_val)
 
         scheduler.step()
 

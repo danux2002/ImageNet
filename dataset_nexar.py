@@ -6,6 +6,7 @@ import numpy as np
 import torch
 import math
 
+from strip_crop import crop_strip, load_strip_info, pick_offset
 from tta_labels import (DEFAULT_FPS, DEFAULT_HORIZON, tta_targets, tta_weights)
 
 from torch.utils.data import Dataset
@@ -39,7 +40,9 @@ def _path_parts(p):
 class Dataset(Dataset):
     def __init__(self, dataset_path, img_dataset_path, split_path, ref_interval, objmap_file, training,
                  manifest_path=None, horizon=DEFAULT_HORIZON, fps=DEFAULT_FPS,
-                 censor=True, weight_mode="linear", w_max=5.0):
+                 censor=True, weight_mode="linear", w_max=5.0,
+                 strip_info=None, end_offset="zero", crash_end_prob=0.5, offset_seed=0,
+                 clip_list=None):
 
         """
         Input:
@@ -59,6 +62,14 @@ class Dataset(Dataset):
         censor: True for the horizon-censored design, False for countdown-to-zero
         weight_mode / w_max: per-frame loss weighting, see tta_labels.tta_weights
 
+        Training clips with varying end points (optional, see strip_crop.py):
+        strip_info: strip_info.csv; the training features are then 65-frame strips
+            and a 50-frame clip is cut from the strip each time it is loaded
+        end_offset: zero | mix | testlike, where that clip ends relative to the crash
+        crash_end_prob: with "mix", the share of clips that end at the crash
+        offset_seed: with "testlike", fixes the offset of every clip
+        clip_list: use only these lines of the split file (train/validation split)
+
         """
 
         self.training = training
@@ -68,6 +79,11 @@ class Dataset(Dataset):
         self.weight_mode = weight_mode
         self.w_max = w_max
         self.manifest = self._load_manifest(manifest_path)
+        self.strip_info = load_strip_info(strip_info) if strip_info else None
+        self.end_offset = end_offset
+        self.crash_end_prob = crash_end_prob
+        self.offset_seed = offset_seed
+        self.clip_list = None if clip_list is None else set(clip_list)
         self.img_dataset_path = img_dataset_path
         self.feature_paths = self._extract_feature_paths(dataset_path, split_path, training)
         self.transform = transforms.Compose([transforms.ToTensor(), ])
@@ -102,6 +118,14 @@ class Dataset(Dataset):
         split_path = os.path.join(split_path, fn)
         with open(split_path) as file:
             lines = file.read().splitlines()
+        if self.clip_list is not None:
+            lines = [l for l in lines if l in self.clip_list]
+        if self.strip_info is not None:
+            usable = [l for l in lines
+                      if _path_parts(l)[-1].split(".")[0] in self.strip_info]
+            if len(usable) < len(lines):
+                print(f"strips: {len(lines) - len(usable)} of {len(lines)} clips have no usable strip, skipped")
+            lines = usable
         feature_paths = []
 
         for line in lines:
@@ -145,13 +169,14 @@ class Dataset(Dataset):
                 }
         return manifest
 
-    def _get_tta(self, clip_id, n_frames, curr_vid_label):
+    def _get_tta(self, clip_id, n_frames, curr_vid_label, toa_frame=None):
 
         """ Per-frame TTA target and loss weight for one clip.
 
         Falls back to the trim convention (impact on the final frame) when the
         clip is absent from the manifest, so a stale manifest degrades to the
-        documented default rather than crashing mid-epoch.
+        documented default rather than crashing mid-epoch. A given toa_frame
+        (a clip cut from a strip) replaces the crash frame of an accident clip.
 
         """
 
@@ -159,6 +184,7 @@ class Dataset(Dataset):
             zeros = torch.zeros(n_frames, dtype=torch.float32)
             return zeros, zeros
 
+        crop_toa = toa_frame
         row = self.manifest.get(clip_id)
         if row is None:
             toa_frame = n_frames - 1 if curr_vid_label > 0 else -1
@@ -169,6 +195,9 @@ class Dataset(Dataset):
                 raise ValueError(
                     f"{clip_id}: manifest label {row['label']} disagrees with "
                     f"the filename rule {curr_vid_label}")
+
+        if crop_toa is not None and curr_vid_label > 0:
+            toa_frame = crop_toa
 
         y = tta_targets(n_frames, toa_frame, curr_vid_label,
                         fps, self.horizon, self.censor)
@@ -234,7 +263,16 @@ class Dataset(Dataset):
         # Per-frame time-to-accident targets and loss weights (regression head).
         # curr_toa above is left alone: eval_utils.evaluation() still needs it.
         file_name = parts[-1].split(".")[0]
-        tta, w_tta = self._get_tta(file_name, all_feat.shape[0], curr_vid_label)
+        end_offset, crop_toa = None, None
+        if self.strip_info is not None:
+            # torch's generator is seeded per worker and per epoch, so clips vary
+            end_offset = pick_offset(
+                self.end_offset, self.strip_info[file_name], file_name,
+                self.crash_end_prob, self.offset_seed,
+                randint=lambda lo, hi: int(torch.randint(lo, hi + 1, (1,))),
+                rand=lambda: float(torch.rand(1)))
+            crop_toa = self.n_frames - 1 + end_offset
+        tta, w_tta = self._get_tta(file_name, all_feat.shape[0], curr_vid_label, crop_toa)
 
         # Reading frame (i3d) features for the frames
         split_dir = parts[-2]
@@ -252,7 +290,13 @@ class Dataset(Dataset):
         #     img_file = os.path.join(self.img_dataset_path, "negative",
         #                             feature_path.split('/')[-1].split(".")[0] + '.npy')
 
-        all_img_feat = self.transform(np.load(img_file)).squeeze(0)
+        img_feat_np = np.load(img_file)
+        if end_offset is not None:
+            img_feat_np, _ = crop_strip(img_feat_np, end_offset)
+        elif self.manifest is not None and len(img_feat_np) != all_feat.shape[0]:
+            raise ValueError(f"{file_name}: {len(img_feat_np)} feature frames, expected "
+                             f"{all_feat.shape[0]}. For 65-frame strips pass --strip_info")
+        all_img_feat = self.transform(img_feat_np).squeeze(0)
         # all_img_feat = all_img_feat[self.start_frame:, :]
         
         # Use VGG16 Features From 0th Index 
