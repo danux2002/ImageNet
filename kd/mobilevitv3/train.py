@@ -75,6 +75,8 @@ def get_args(argv=None):
     d.add_argument("--feat_cache", default="", help="train the temporal head on cached frozen-encoder features")
     d.add_argument("--allow_stride", action="store_true", help="accept k*50-frame videos, use every k-th frame")
     d.add_argument("--num_workers", type=int, default=4)
+    d.add_argument("--persistent_workers", type=int, default=1,
+                   help="0 = restart the loader workers every epoch, which returns their memory (low-RAM sessions)")
     d.add_argument("--max_train_clips", type=int, default=0, help="debug: cap the number of clips")
     d.add_argument("--max_val_clips", type=int, default=0)
 
@@ -229,6 +231,27 @@ def delta_loss(s_norm, t, mean, std):
     return torch.nn.functional.mse_loss(s_norm[:, 1:] - s_norm[:, :-1], t_norm[:, 1:] - t_norm[:, :-1])
 
 
+def memory_line():
+    """RAM of this process and its loader workers, RAM still available, /dev/shm and peak GPU memory.
+    Linux only (empty string elsewhere)."""
+    try:
+        def rss(pid):
+            for l in open(f"/proc/{pid}/status"):
+                if l.startswith("VmRSS"):
+                    return int(l.split()[1]) / 1e6
+            return 0.0
+        import multiprocessing
+        kids = multiprocessing.active_children()
+        avail = next(int(l.split()[1]) for l in open("/proc/meminfo") if l.startswith("MemAvailable")) / 1e6
+        st = os.statvfs("/dev/shm")
+        shm = (st.f_blocks - st.f_bfree) * st.f_frsize / 1e9
+        gpu = f" | GPU peak {torch.cuda.max_memory_allocated() / 1e9:.1f} GB" if torch.cuda.is_available() else ""
+        return (f"  [mem] trainer {rss(os.getpid()):.1f} GB | {len(kids)} workers {sum(rss(k.pid) for k in kids):.1f} GB"
+                f" | RAM available {avail:.1f} GB | /dev/shm {shm:.1f} GB{gpu}")
+    except Exception:
+        return ""
+
+
 def log_versions(out_dir):
     import platform
     v = {"python": platform.python_version(), "torch": torch.__version__,
@@ -324,7 +347,7 @@ def make_loaders(a, tr, va, device):
     g = torch.Generator()
     g.manual_seed(a.seed)
     kw = dict(num_workers=a.num_workers, pin_memory=device.type == "cuda",
-              persistent_workers=a.num_workers > 0)
+              persistent_workers=bool(a.persistent_workers) and a.num_workers > 0)
     ltr = DataLoader(dtr, batch_size=a.batch, shuffle=True, drop_last=False, generator=g, **kw)
     lva = DataLoader(dva, batch_size=a.batch, shuffle=False, **kw)
     return ltr, lva
@@ -533,6 +556,10 @@ def main(argv=None):
         if toa:
             print(f"  positive KD-val clips: cos before accident {val['cos_pre_toa']:.4f} | "
                   f"from accident on {val['cos_post_toa']:.4f}")
+
+        mem = memory_line()
+        if mem:
+            print(mem, flush=True)
 
         is_best = val["cos"] > best_cos
         if is_best:

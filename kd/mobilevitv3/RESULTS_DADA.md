@@ -70,6 +70,17 @@ KD effect = KD − no-KD; share of the gap closed = (KD − no-KD) / (teacher �
 | dada_to_dota | MobileViTv3-S KD | | | | | | | |
 | dada_to_dota | MobileViTv3-S no-KD | | | | | | | |
 
-`dada_to_dota`: Stage-1 "test" = all DOTA clips (domain transfer). Stage 2 = the DoTA grouped folds (`kd_splits_dota/folds`); teacher = the DoTA kfold teacher runs.
+`dada_to_dota`: Stage-1 "test" = all DOTA clips (domain transfer). Its Stage-2 numbers go in the cross-dataset table below, not in the AP / mTTA columns above.
+
+### Cross-dataset VAGNet (`dada_to_dota`)
+
+Student distilled on all DADA; VAGNet trained on all DADA and tested on all DoTA with `train_cross_dataset.py` (same student for both datasets' features). Values from `cross_results.csv`. Report the last epoch; the best epoch is chosen on the test dataset.
+
+| Row | last epoch: AP | mTTA | TTA@R80 | best epoch: AP | mTTA | TTA@R80 |
+|---|---|---|---|---|---|---|
+| teacher (VideoMAE-V2) | | | | | | |
+| MobileViTv3-S KD | | | | | | |
+| MobileViTv3-S no-KD | | | | | | |
+
 
 The `official` rows of the table above (older single-run layout) are the same numbers as the `official` row group here.
