@@ -14,7 +14,7 @@ v1 (run 1, --arch v1): no shift, no LayerNorm/delta/residual, dropout 0.1   9.89
 
 **Run 1 (v1):** KD-val cos 0.7031 (train 0.85), so it over-fits. Cosine by frame was about 0.90 at t=0 and about 0.68 later, so motion is missing. See [RESULTS.md](RESULTS.md) for why v2 changes what it does. Teacher pre-check: **FAIL** (cos about 0.20 vs VideoMAEv2-base), so the stored features come from a fine-tuned teacher.
 
-**DoTA:** the same code runs on DoTA. See [PLAN_KD_DOTA_MOBILEVITV3.md](../../docs/kd/dota/PLAN_KD_DOTA_MOBILEVITV3.md), [notebooks/kd_dota_mobilevitv3_kaggle.ipynb](../../notebooks/kd_dota_mobilevitv3_kaggle.ipynb) (KD training and testing) and [notebooks/kd_dota_stage2_vagnet_kaggle.ipynb](../../notebooks/kd_dota_stage2_vagnet_kaggle.ipynb) (VAGNet Stage 2, shared with MoViNet). The DoTA additions sit behind flags whose defaults are the Nexar behaviour:
+**DoTA:** the same code runs on DoTA. See [PLAN_KD_DOTA_MOBILEVITV3.md](../../docs/kd/dota/PLAN_KD_DOTA_MOBILEVITV3.md), [notebooks/kd_dota_mobilevitv3_kaggle.ipynb](../../notebooks/kd_dota_mobilevitv3_kaggle.ipynb) (KD training and testing) and [notebooks/vagnet_cross_mobilevitv3_kd_kaggle.ipynb](../../notebooks/vagnet_cross_mobilevitv3_kd_kaggle.ipynb) (VAGNet, cross-dataset). The DoTA additions sit behind flags whose defaults are the Nexar behaviour:
 - `.avi` videos;
 - a flat teacher `<cls>/<id>.npy`;
 - `--split_mode grouped`, `--pool_list` and `--toa_dir` in `train.py`;
@@ -96,11 +96,11 @@ If you hit CUDA OOM once the backbone is unfrozen: set `GRAD_CKPT = 1`, or set `
 
 VAGNet is evaluated with 5-fold cross-validation, so a student distilled on `train_split.txt` would have seen clips that land in a CV test fold. Each KD notebook run therefore uses one `MODE`:
 
-| `MODE` | student trained on | Stage-1 test | Stage 2 (`notebooks/kd_mobilevitv3_stage2_modes_kaggle.ipynb`) |
+| `MODE` | student trained on | Stage-1 test | Stage 2 |
 |---|---|---|---|
-| `official` | `train_split.txt` | `test_split.txt` | `RUN = "<ds>_official"`: train_split → test_split |
-| `kfold` (`FOLD` 1..5) | grouped fold-k train clips | fold-k test clips | `RUN = "<ds>_kfold"`, then `--aggregate` |
-| `cross` | all of this dataset | all of the other dataset | `RUN = "dota_to_dada"` / `"dada_to_dota"`: `train_cross_dataset.py`, VAGNet trained on all of this dataset, tested on all of the other |
+| `official` | `train_split.txt` | `test_split.txt` | `stage2_dota.py --mode fixed`: train_split → test_split |
+| `kfold` (`FOLD` 1..5) | grouped fold-k train clips | fold-k test clips | `stage2_dota.py --mode fold --fold k`, then `--aggregate` |
+| `cross` | all of this dataset | all of the other dataset | `notebooks/vagnet_cross_mobilevitv3_kd_kaggle.ipynb` and `notebooks/vagnet_cross_mobilevitv3_nokd_kaggle.ipynb` (`train_cross_dataset.py`): VAGNet trained on all of this dataset, tested on all of the other |
 
 The `cross` Stage 2 is the supervisor's cross-dataset protocol ([guide](../../docs/cross_dataset/CROSS_DATASET_GUIDE.md); `train_cross_dataset.py` is copied unchanged from `GayashanKavishka/ImageNet`). It replaces the 5-fold CV inside the test dataset that the older plans (contract §12, DADA plan 1b) describe. Both datasets' features of a row come from the same student, so the exports (KD and no-KD) contain `training/` (this dataset) and `testing/` (the other one).
 
@@ -108,14 +108,12 @@ Notebooks: `notebooks/kd_dota_mobilevitv3_kaggle.ipynb` (DoTA), `notebooks/kd_mo
 
 Shared files copied byte-identical from `gayashan/kd-dada-movinet`: `kd/dada/stage_dada.py`, `kd/dota_stage2/folds.py`, `kd/dota_stage2/stage2_dota.py`, `kd/movinet/stage1_test_metrics_cell.py`. Folds (`kd_splits_{dota,dada}/folds/`) and KD splits (`kd_splits_{dota,dada}[_<RUN_TAG>]/`) are written by whoever runs first and must be committed; the other side's runs check against them.
 
-`notebooks/kd_d{o,a}ta_stage2_vagnet_kaggle.ipynb` (the simple `cross_validate_*.py` cells) remain as the paper-style reference; for a student trained on `train_split.txt` their numbers are optimistic.
-
 ## 6. No-KD baseline (standalone, Nexar / DoTA / DADA)
 
 MobileViTv3 counterpart of `kd/movinet/no-KD-script.py`: the same student `train.py` builds (S, v2), ImageNet backbone, head seeded with 42, **no distillation**, on the teacher's scale with the kd_train `teacher_stats.npz` (taken from the matching KD run's output if attached, else recomputed with the same split rule). `make_nokd_ckpt.py` builds it without a trained checkpoint (`--variant/--arch` instead of `--like`; the config equals a KD run's `student_cfg`), and `export.py` exports it unchanged.
 
 * `notebooks/nokd_mobilevitv3_kaggle.ipynb`: `DATASET` = `nexar` | `dota` | `dada`, `MODE` as in section 5 (`nexar`: `official`). No training (~1 h export). Publishes `<ds>-student-feat-mobilevitv3-s-nokd[-<run tag>]`, the same slug as the KD notebooks' `RUN_NOKD`, so set `RUN_NOKD = False` there when this notebook made it. In `cross` mode it exports both datasets; an older testing-only export cannot be used for the cross-dataset Stage 2.
-* DoTA / DADA Stage 2: `kd_mobilevitv3_stage2_modes_kaggle.ipynb`, `ROWS = ["mvt3_nokd"]` (finds the slug, or this notebook's output `nokd_mobilevitv3_<ds>[_<tag>]/nokd_S_v2`).
+* DoTA / DADA Stage 2 (`cross`): `notebooks/vagnet_cross_mobilevitv3_nokd_kaggle.ipynb`.
 * Nexar Stage 2: `notebooks/nexar_stage2_vagnet_nokd_kaggle.ipynb` (`train_nexar.py`, 20 epochs, 10 fps; teacher / KD rows optional for the same session).
 
 KD effect = KD − no-KD; share of the gap closed = (KD − no-KD) / (teacher − no-KD).

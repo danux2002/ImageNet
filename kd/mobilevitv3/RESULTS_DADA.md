@@ -2,7 +2,7 @@
 
 Fill this in from the two Kaggle notebooks (plan: [PLAN_KD_MOBILEVITV3_DADA.md](../../docs/kd/dada/PLAN_KD_MOBILEVITV3_DADA.md)).
 - Stage 1 (staging, KD training, KD testing): [kd_mobilevitv3_dada_kaggle.ipynb](../../notebooks/kd_mobilevitv3_dada_kaggle.ipynb). Section 11 prints the Stage-1 test table, section 15 the row below.
-- Stage 2 (VAGNet AP / mTTA, `cross_validate_dota.py`, 5 folds): [kd_dada_stage2_vagnet_kaggle.ipynb](../../notebooks/kd_dada_stage2_vagnet_kaggle.ipynb).
+- Stage 2 (VAGNet AP / mTTA, cross-dataset): [vagnet_cross_mobilevitv3_kd_kaggle.ipynb](../../notebooks/vagnet_cross_mobilevitv3_kd_kaggle.ipynb) and [vagnet_cross_mobilevitv3_nokd_kaggle.ipynb](../../notebooks/vagnet_cross_mobilevitv3_nokd_kaggle.ipynb).
 
 | Model | Variant | KD-val cos ↑ | KD-val MSE (norm) ↓ | KD-test cos ↑ (all) | KD-test MSE (norm) ↓ | Test cos pos / neg | AP ↑ | mTTA ↑ | Params (M) | GFLOPs / frame | FPS GPU | FPS CPU |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -40,7 +40,7 @@ Cosine by frame (testing all): f0 __ | f1-4 __ | f5-14 __ | f15-29 __ | f30-49 _
 ## Results per evaluation mode (contract §12 / DADA plan 1b)
 
 One row group per `RUN_TAG`, each with the teacher, the distilled student (KD) and the no-KD control, all through the same Stage 2.
-KD notebook section 16 prints the KD row; `kd_mobilevitv3_stage2_modes_kaggle.ipynb` gives the Stage-2 columns.
+KD notebook section 16 prints the KD row; the two `vagnet_cross_mobilevitv3_*` notebooks give the cross-dataset numbers.
 KD effect = KD − no-KD; share of the gap closed = (KD − no-KD) / (teacher − no-KD).
 
 | RUN_TAG | Row | KD-val cos ↑ | KD-val MSE (norm) ↓ | Test cos ↑ (all / pos / neg) | Test MSE (norm) ↓ | AP best ↑ | mTTA at best ↑ | AP mean over epochs ↑ |
@@ -74,7 +74,7 @@ KD effect = KD − no-KD; share of the gap closed = (KD − no-KD) / (teacher �
 
 ### Cross-dataset VAGNet (`dada_to_dota`)
 
-Student distilled on all DADA; VAGNet trained on all DADA and tested on all DoTA with `train_cross_dataset.py` (same student for both datasets' features). Values from `cross_results.csv`. Report the last epoch; the best epoch is chosen on the test dataset.
+Student distilled on all DADA; VAGNet trained on all DADA and tested on all DoTA with `train_cross_dataset.py` (same student for both datasets' features). Values from the table at the end of each `vagnet_cross_mobilevitv3_*` notebook. Report the last epoch; the best epoch is chosen on the test dataset.
 
 | Row | last epoch: AP | mTTA | TTA@R80 | best epoch: AP | mTTA | TTA@R80 |
 |---|---|---|---|---|---|---|
